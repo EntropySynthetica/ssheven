@@ -13,6 +13,7 @@
 #include <string.h>
 
 #include <Sound.h>
+#include <Gestalt.h>
 
 #include <vterm.h>
 
@@ -160,6 +161,128 @@ static inline int contrasting_qd(int qdc)
 			return blackColor;
 		default:
 			return whiteColor;
+	}
+}
+
+// whether we have Color Quickdraw, and so can draw any RGB color
+static int has_color_qd = 0;
+
+static void detect_color_qd(void)
+{
+	long qd_version = 0;
+	has_color_qd = (Gestalt(gestaltQuickdrawVersion, &qd_version) == noErr) && (qd_version >= gestalt8BitQD);
+}
+
+// A cell color, ready to draw. Either a 24 bit RGB value (0xRRGGBB), or one of
+// the eight classic Quickdraw color constants marked with QD_COLOR_FLAG. Colors
+// the terminal leaves at their defaults use the Quickdraw colors from the
+// preferences, as do all colors without Color Quickdraw.
+typedef uint32_t draw_color;
+#define QD_COLOR_FLAG 0x01000000UL
+
+static inline draw_color qd_draw_color(int qdc)
+{
+	return QD_COLOR_FLAG | (draw_color)qdc;
+}
+
+static draw_color resolve_color(const VTermColor* c, int is_bg)
+{
+	if (is_bg ? VTERM_COLOR_IS_DEFAULT_BG(c) : VTERM_COLOR_IS_DEFAULT_FG(c))
+	{
+		return qd_draw_color(is_bg ? prefs.bg_color : prefs.fg_color);
+	}
+
+	if (!has_color_qd) return qd_draw_color(vterm_color_to_qd(c));
+
+	VTermColor rgb = *c;
+	vterm_screen_convert_color_to_rgb(con.vts, &rgb);
+
+	return ((draw_color)rgb.rgb.red << 16) | ((draw_color)rgb.rgb.green << 8) | (draw_color)rgb.rgb.blue;
+}
+
+static inline void rgb_from_draw_color(draw_color c, RGBColor* rgb)
+{
+	// scale 8 bits to 16 bits per channel, so 0xFF becomes 0xFFFF
+	rgb->red   = (unsigned short)(((c >> 16) & 0xFF) * 0x101);
+	rgb->green = (unsigned short)(((c >>  8) & 0xFF) * 0x101);
+	rgb->blue  = (unsigned short)(( c        & 0xFF) * 0x101);
+}
+
+static void apply_fg(draw_color c)
+{
+	if (c & QD_COLOR_FLAG)
+	{
+		ForeColor((long)(c & ~QD_COLOR_FLAG));
+	}
+	else
+	{
+		RGBColor rgb;
+		rgb_from_draw_color(c, &rgb);
+		RGBForeColor(&rgb);
+	}
+}
+
+static void apply_bg(draw_color c)
+{
+	if (c & QD_COLOR_FLAG)
+	{
+		BackColor((long)(c & ~QD_COLOR_FLAG));
+	}
+	else
+	{
+		RGBColor rgb;
+		rgb_from_draw_color(c, &rgb);
+		RGBBackColor(&rgb);
+	}
+}
+
+// pick black or white, whichever is easier to read on the given color
+static draw_color contrasting(draw_color bg)
+{
+	if (bg & QD_COLOR_FLAG)
+	{
+		return qd_draw_color(contrasting_qd((int)(bg & ~QD_COLOR_FLAG)));
+	}
+
+	unsigned long luma = ((bg >> 16) & 0xFF) * 299 + ((bg >> 8) & 0xFF) * 587 + (bg & 0xFF) * 114;
+
+	return (luma > 128000UL) ? 0x000000 : 0xFFFFFF;
+}
+
+// The port's colors. The fgColor/bkColor fields of a color port hold pixel
+// values, not Quickdraw color constants, so they can't be saved and restored
+// by copying those fields there.
+struct saved_colors
+{
+	RGBColor fg_rgb, bg_rgb;
+	long fg, bg;
+};
+
+static void save_colors(struct saved_colors* s)
+{
+	if (has_color_qd)
+	{
+		GetForeColor(&s->fg_rgb);
+		GetBackColor(&s->bg_rgb);
+	}
+	else
+	{
+		s->fg = qd.thePort->fgColor;
+		s->bg = qd.thePort->bkColor;
+	}
+}
+
+static void restore_colors(const struct saved_colors* s)
+{
+	if (has_color_qd)
+	{
+		RGBForeColor(&s->fg_rgb);
+		RGBBackColor(&s->bg_rgb);
+	}
+	else
+	{
+		qd.thePort->fgColor = s->fg;
+		qd.thePort->bkColor = s->bg;
 	}
 }
 
@@ -483,8 +606,8 @@ void draw_screen_color(Rect* r)
 	short save_font      = qd.thePort->txFont;
 	short save_font_size = qd.thePort->txSize;
 	short save_font_face = qd.thePort->txFace;
-	long save_font_fg   = qd.thePort->fgColor;
-	long save_font_bg   = qd.thePort->bkColor;
+	struct saved_colors save_font_colors;
+	save_colors(&save_font_colors);
 
 	TextFont(kFontIDMonaco);
 	TextSize(prefs.font_size); // fn takes short
@@ -525,20 +648,20 @@ void draw_screen_color(Rect* r)
 
 	char row_text[con.size_x];
 	uint32_t row_shape[con.size_x];
-	int row_shape_color[con.size_x];
+	draw_color row_shape_color[con.size_x];
 	Rect run_rect;
 	short vertical_offset = (short)(r->top + con.cell_height - font_offset + 2);
 	short run_start_col, run_length;
 	short run_face, next_face;
-	int run_fg, run_bg;
-	int next_fg, next_bg;
+	draw_color run_fg, run_bg;
+	draw_color next_fg, next_bg;
 
 	for (pos.row = 0; pos.row < con.size_y; pos.row++)
 	{
 		run_length = 0;
 		run_start_col = 0;
 		run_rect = cell_rect(0, pos.row, con.win->portRect);
-		run_fg = run_bg = -1;
+		run_fg = run_bg = 0;
 		run_face = normal;
 
 		for (pos.col = 0; pos.col < con.size_x; pos.col++)
@@ -559,12 +682,12 @@ void draw_screen_color(Rect* r)
 				row_text[pos.col] = cell_to_char(&vtsc);
 			}
 
-			next_fg = vterm_color_to_qd(&vtsc.fg);
-			next_bg = vterm_color_to_qd(&vtsc.bg);
+			next_fg = resolve_color(&vtsc.fg, 0);
+			next_bg = resolve_color(&vtsc.bg, 1);
 
 			if (vtsc.attrs.reverse ^ (i < select_end && i >= select_start))
 			{
-				int tmp = next_fg;
+				draw_color tmp = next_fg;
 				next_fg = next_bg;
 				next_bg = tmp;
 			}
@@ -573,7 +696,7 @@ void draw_screen_color(Rect* r)
 			// which would make the text invisible
 			if (next_fg == next_bg && row_text[pos.col] != ' ')
 			{
-				next_fg = contrasting_qd(next_bg);
+				next_fg = contrasting(next_bg);
 			}
 
 			row_shape_color[pos.col] = next_fg;
@@ -587,8 +710,8 @@ void draw_screen_color(Rect* r)
 			if (run_length > 0 && (next_fg != run_fg || next_bg != run_bg || next_face != run_face))
 			{
 				// draw what we've got so far
-				BackColor(run_bg);
-				ForeColor(run_fg);
+				apply_bg(run_bg);
+				apply_fg(run_fg);
 				EraseRect(&run_rect);
 				MoveTo(run_rect.left, vertical_offset);
 				TextFace(run_face);
@@ -613,8 +736,8 @@ void draw_screen_color(Rect* r)
 		}
 
 		// draw the last run in the row
-		BackColor(run_bg);
-		ForeColor(run_fg);
+		apply_bg(run_bg);
+		apply_fg(run_fg);
 		EraseRect(&run_rect);
 		MoveTo(run_rect.left, vertical_offset);
 		TextFace(run_face);
@@ -626,7 +749,7 @@ void draw_screen_color(Rect* r)
 			if (row_shape[col])
 			{
 				Rect cell = cell_rect(col, pos.row, con.win->portRect);
-				ForeColor(row_shape_color[col]);
+				apply_fg(row_shape_color[col]);
 				draw_powerline_shape(row_shape[col], &cell);
 			}
 		}
@@ -644,8 +767,7 @@ void draw_screen_color(Rect* r)
 	TextFont(save_font);
 	TextSize(save_font_size);
 	TextFace(save_font_face);
-	qd.thePort->fgColor = save_font_fg;
-	qd.thePort->bkColor = save_font_bg;
+	restore_colors(&save_font_colors);
 
 	draw_resize_corner();
 }
@@ -666,14 +788,14 @@ void draw_screen_fast(Rect* r)
 	short save_font      = qd.thePort->txFont;
 	short save_font_size = qd.thePort->txSize;
 	short save_font_face = qd.thePort->txFace;
-	long save_font_fg   = qd.thePort->fgColor;
-	long save_font_bg   = qd.thePort->bkColor;
+	struct saved_colors save_font_colors;
+	save_colors(&save_font_colors);
 
 	TextFont(kFontIDMonaco);
 	TextSize(prefs.font_size);
 	TextFace(normal);
-	qd.thePort->bkColor = prefs.bg_color;
-	qd.thePort->fgColor = prefs.fg_color;
+	BackColor(prefs.bg_color);
+	ForeColor(prefs.fg_color);
 	TextMode(srcOr); // or mode is faster for drawing black on white
 
 	int select_start = -1;
@@ -752,8 +874,7 @@ void draw_screen_fast(Rect* r)
 	TextFont(save_font);
 	TextSize(save_font_size);
 	TextFace(save_font_face);
-	qd.thePort->fgColor = save_font_fg;
-	qd.thePort->bkColor = save_font_bg;
+	restore_colors(&save_font_colors);
 
 	//draw_resize_corner();
 }
@@ -939,8 +1060,8 @@ void font_size_change()
 	short save_font = qd.thePort->txFont;
 	short save_font_size = qd.thePort->txSize;
 	short save_font_face = qd.thePort->txFace;
-	long save_font_fg   = qd.thePort->fgColor;
-	long save_font_bg   = qd.thePort->bkColor;
+	struct saved_colors save_font_colors;
+	save_colors(&save_font_colors);
 
 	BackColor(prefs.bg_color);
 	ForeColor(prefs.fg_color);
@@ -969,22 +1090,20 @@ void font_size_change()
 	EraseRect(&(con.win->portRect));
 	InvalRect(&(con.win->portRect));
 
-	BackColor(save_font_bg);
-	ForeColor(save_font_fg);
+	restore_colors(&save_font_colors);
 }
 
 void reset_console(void)
 {
-	long save_fg = qd.thePort->fgColor;
-	long save_bg = qd.thePort->bkColor;
+	struct saved_colors save;
+	save_colors(&save);
 
 	ForeColor(prefs.fg_color);
 	BackColor(prefs.bg_color);
 
 	EraseRect(&con.win->portRect);
 
-	ForeColor(save_fg);
-	BackColor(save_bg);
+	restore_colors(&save);
 
 	con.cursor_x = 0;
 	con.cursor_y = 0;
@@ -1013,8 +1132,11 @@ void console_setup(void)
 	short save_font = qd.thePort->txFont;
 	short save_font_size = qd.thePort->txSize;
 	short save_font_face = qd.thePort->txFace;
-	long save_font_fg   = qd.thePort->fgColor;
-	long save_font_bg   = qd.thePort->bkColor;
+
+	detect_color_qd();
+
+	struct saved_colors save_font_colors;
+	save_colors(&save_font_colors);
 
 	initialize_unicode_map();
 
@@ -1049,7 +1171,12 @@ void console_setup(void)
 
 	ConstStr255Param title = (ConstStr255Param)"\pssheven " SSHEVEN_VERSION;
 
-	WindowPtr win = NewWindow(NULL, &initial_window_bounds, title, true, documentProc, (WindowPtr)-1, true, 0);
+	// a color window can show any RGB color; a plain one only the eight basic ones
+	WindowPtr win;
+	if (has_color_qd)
+		win = (WindowPtr)NewCWindow(NULL, &initial_window_bounds, title, true, documentProc, (WindowPtr)-1, true, 0);
+	else
+		win = NewWindow(NULL, &initial_window_bounds, title, true, documentProc, (WindowPtr)-1, true, 0);
 
 	Rect portRect = win->portRect;
 
@@ -1082,8 +1209,7 @@ void console_setup(void)
 
 	setup_key_translation();
 
-	BackColor(save_font_bg);
-	ForeColor(save_font_fg);
+	restore_colors(&save_font_colors);
 }
 
 // TODO: make this update all the cells with the default colors
