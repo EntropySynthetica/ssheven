@@ -11,6 +11,7 @@
 #include <OpenTptInternet.h>
 #include <StandardFile.h>
 #include <Folders.h>
+#include <Threads.h>
 
 #include <libssh2.h>
 
@@ -19,9 +20,13 @@
 
 #include "ssheven-constants.r"
 
-// sinful globals
+struct session;
+
+// a terminal window: what's on screen, and how it's drawn
 struct ssheven_console
 {
+	struct session* session; // the session this console belongs to
+
 	WindowPtr win;
 
 	short size_x;
@@ -51,8 +56,7 @@ struct ssheven_console
 	VTermScreen* vts;
 };
 
-extern struct ssheven_console con;
-
+// a session's network connection
 struct ssheven_ssh_connection
 {
 	LIBSSH2_CHANNEL* channel;
@@ -61,10 +65,55 @@ struct ssheven_ssh_connection
 	EndpointRef endpoint;
 
 	char* recv_buffer;
-	char* send_buffer;
 };
 
-extern struct ssheven_ssh_connection ssh_con;
+enum THREAD_COMMAND { WAIT, READ, EXIT };
+// UNINITIALIZED: no connection yet; CONNECTING: the read thread is setting up
+// the connection; OPEN: logged in; CLEANUP: closing; DONE: closed
+enum THREAD_STATE { UNINITIALIZED, CONNECTING, OPEN, CLEANUP, DONE };
+
+// bytes waiting for a session's network thread to send
+#define SEND_QUEUE_SIZE (16 * 1024)
+
+// one terminal window and its connection. Each has its own network (read)
+// thread while connecting or connected, and only that thread uses the ssh
+// session and endpoint; other threads hand it things to send.
+struct session
+{
+	struct session* next; // all open sessions, in a list
+
+	struct ssheven_console con;
+	struct ssheven_ssh_connection ssh;
+
+	// the network thread, and what it's been told and is doing
+	ThreadID thread;
+	volatile enum THREAD_COMMAND command;
+	volatile enum THREAD_STATE state;
+
+	// set when the window is resized; the network thread tells the server
+	volatile int pty_resize_pending;
+
+	// typing, pastes and the terminal's replies, for the network thread
+	char send_queue[SEND_QUEUE_SIZE];
+	size_t send_queue_len;
+
+	// when libssh2 couldn't finish a write, how many bytes it was given: it
+	// has to be called again with the same ones
+	size_t send_in_progress;
+
+	// what this session connects with, copied from prefs when connecting
+	// (pascal strings, laid out like the ones in prefs)
+	char hostname[514];
+	char username[257];
+	char password[257];
+	char port[257];
+	int auth_type; // USE_KEY or USE_PASSWORD
+	char* pubkey_path; // malloc'd copies
+	char* privkey_path;
+};
+
+// every open session
+extern struct session* sessions;
 
 struct preferences
 {
@@ -101,25 +150,23 @@ extern struct preferences prefs;
 
 extern char key_to_vterm[256];
 
-enum THREAD_COMMAND { WAIT, READ, EXIT };
-// UNINITIALIZED: no connection yet; CONNECTING: the read thread is setting up
-// the connection; OPEN: logged in; CLEANUP: closing; DONE: closed
-enum THREAD_STATE { UNINITIALIZED, CONNECTING, OPEN, CLEANUP, DONE };
-
 // the length of a pascal string; the length byte is unsigned, but our pascal
 // strings are char arrays, so reading it directly gives a negative number for
 // lengths over 127
 #define PSTRLEN(s) ((size_t)(unsigned char)(s)[0])
 
-// make the console window the current port again (dialogs change it, and
+// make a terminal window the current port again (dialogs change it, and
 // disposing them leaves it pointing at freed memory)
 void set_console_port(void);
 
-// show who we're connected to in the window title, or the app's name
-void update_window_title(int connected);
+// show who a session is connected to in its window's title, or the app's name
+void update_window_title(struct session* s);
 
-extern enum THREAD_COMMAND read_thread_command;
-extern enum THREAD_STATE read_thread_state;
+// enable the File and Edit menu items for the front window's session
+void update_menus(void);
+
+// the session a window belongs to, or NULL if it isn't a terminal window
+struct session* session_for_window(WindowPtr w);
 
 int save_prefs(void);
 void set_window_title(WindowPtr w, const char* c_name, size_t length);
@@ -128,6 +175,6 @@ OSErr FSpPathFromLocation(FSSpec* spec, int* length, Handle* fullPath);
 
 pascal void ButtonFrameProc(DialogRef dlg, DialogItemIndex itemNo);
 
-int connect(void);
-int connect_to_saved_host(void);
-void disconnect(void);
+int connect(struct session* s);
+int connect_to_saved_host(struct session* s);
+void disconnect(struct session* s);

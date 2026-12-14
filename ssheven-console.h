@@ -9,21 +9,36 @@
 
 #include "MacTypes.h"
 
-void reset_console(void);
-void console_setup(void);
+#include <stddef.h>
 
-void draw_screen(Rect* r);
+struct session;
+struct ssheven_console;
 
-void printf_i(const char* c, ...);
+// once, when starting up
+void console_startup(void);
 
-void check_cursor(void);
+// make a session's terminal window (at left, top) and terminal; returns 0 if
+// there isn't enough memory
+int console_open(struct session* s, short left, short top);
 
-void mouse_click(Point p, int click);
+// free a session's terminal and close its window
+void console_close(struct ssheven_console* con);
 
-void update_console_colors(void);
+void reset_console(struct ssheven_console* con);
 
-size_t get_selection(char** selection);
+void draw_screen(struct ssheven_console* con, Rect* r);
 
-void clear_selection(void);
+// print to a session's terminal
+void printf_i(struct session* s, const char* c, ...);
 
-void font_size_change(void);
+void check_cursor(struct ssheven_console* con);
+
+void mouse_click(struct ssheven_console* con, Point p, int click);
+
+void update_console_colors(struct ssheven_console* con);
+
+size_t get_selection(struct ssheven_console* con, char** selection);
+
+void clear_selection(struct ssheven_console* con);
+
+void font_size_change(struct ssheven_console* con);

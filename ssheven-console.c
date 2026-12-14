@@ -18,22 +18,14 @@
 
 #include <vterm.h>
 
-// Dialogs make themselves the current port, and disposing one leaves the
-// current port pointing at freed memory, so everything that draws in or
-// invalidates the console window sets it as the port first.
-void set_console_port(void)
-{
-	if (con.win != NULL) SetPort(con.win);
-}
-
 // InvalRect on the console window, whatever the current port is
-static void inval_console_rect(const Rect* r)
+static void inval_console_rect(struct ssheven_console* con, const Rect* r)
 {
-	if (con.win == NULL) return;
+	if (con->win == NULL) return;
 
 	GrafPtr old_port;
 	GetPort(&old_port);
-	SetPort(con.win);
+	SetPort(con->win);
 	InvalRect(r);
 	SetPort(old_port);
 }
@@ -83,38 +75,33 @@ void setup_key_translation(void)
 	//key_to_vterm[0] = VTERM_KEY_KP_EQUAL;
 }
 
-inline Rect cell_rect(int x, int y, Rect bounds)
+static inline Rect cell_rect(struct ssheven_console* con, int x, int y, Rect bounds)
 {
-	Rect r = { (short) (bounds.top + y * con.cell_height + 2), (short) (bounds.left + x * con.cell_width + 2),
-		(short) (bounds.top + (y+1) * con.cell_height + 2), (short) (bounds.left + (x+1) * con.cell_width + 2) };
+	Rect r = { (short) (bounds.top + y * con->cell_height + 2), (short) (bounds.left + x * con->cell_width + 2),
+		(short) (bounds.top + (y+1) * con->cell_height + 2), (short) (bounds.left + (x+1) * con->cell_width + 2) };
 	return r;
 }
 
-void print_string(const char* c)
+static void print_string(struct ssheven_console* con, const char* c)
 {
-	vterm_input_write(con.vterm, c, strlen(c));
+	vterm_input_write(con->vterm, c, strlen(c));
 }
 
-inline void draw_char(int x, int y, Rect* r, char c)
+
+static void toggle_cursor(struct ssheven_console* con)
 {
-	MoveTo((short)(r->left + 2 + x * con.cell_width), (short)(r->top + 2 - font_offset + ((y+1) * con.cell_height)));
-	DrawChar(c);
+	con->cursor_state = !con->cursor_state;
+	Rect cursor = cell_rect(con, con->cursor_x, con->cursor_y, con->win->portRect);
+	inval_console_rect(con, &cursor);
 }
 
-void toggle_cursor(void)
-{
-	con.cursor_state = !con.cursor_state;
-	Rect cursor = cell_rect(con.cursor_x, con.cursor_y, con.win->portRect);
-	inval_console_rect(&cursor);
-}
-
-void check_cursor(void)
+void check_cursor(struct ssheven_console* con)
 {
 	uint32_t now = TickCount();
-	if ((now - con.last_cursor_blink) > GetCaretTime())
+	if ((now - con->last_cursor_blink) > GetCaretTime())
 	{
-		toggle_cursor();
-		con.last_cursor_blink = now;
+		toggle_cursor(con);
+		con->last_cursor_blink = now;
 	}
 }
 
@@ -206,7 +193,7 @@ static inline draw_color qd_draw_color(int qdc)
 	return QD_COLOR_FLAG | (draw_color)qdc;
 }
 
-static draw_color resolve_color(const VTermColor* c, int is_bg)
+static draw_color resolve_color(struct ssheven_console* con, const VTermColor* c, int is_bg)
 {
 	if (is_bg ? VTERM_COLOR_IS_DEFAULT_BG(c) : VTERM_COLOR_IS_DEFAULT_FG(c))
 	{
@@ -216,7 +203,7 @@ static draw_color resolve_color(const VTermColor* c, int is_bg)
 	if (!has_color_qd) return qd_draw_color(vterm_color_to_qd(c));
 
 	VTermColor rgb = *c;
-	vterm_screen_convert_color_to_rgb(con.vts, &rgb);
+	vterm_screen_convert_color_to_rgb(con->vts, &rgb);
 
 	return ((draw_color)rgb.rgb.red << 16) | ((draw_color)rgb.rgb.green << 8) | (draw_color)rgb.rgb.blue;
 }
@@ -338,7 +325,7 @@ static short isqrt(short n)
 // draw an icon from ssheven-glyphs.h in the current foreground color, as large
 // as fits in area (scaled up by whole steps, or squeezed down); centered, or at
 // the left like a Nerd Font icon that overflows into the space after it
-void draw_glyph_icon(int icon, const Rect* area, int align_left)
+static void draw_glyph_icon(struct ssheven_console* con, int icon, const Rect* area, int align_left)
 {
 	short w = (short)(area->right - area->left);
 	short h = (short)(area->bottom - area->top);
@@ -366,20 +353,20 @@ void draw_glyph_icon(int icon, const Rect* area, int align_left)
 	SetRect(&src, 0, 0, GLYPH_ICON_SIZE, GLYPH_ICON_SIZE);
 
 	// srcOr draws the set pixels in the foreground color and leaves the rest
-	CopyBits(&bm, &((GrafPtr)con.win)->portBits, &src, &dst, srcOr, NULL);
+	CopyBits(&bm, &((GrafPtr)con->win)->portBits, &src, &dst, srcOr, NULL);
 }
 
 // draw the icon for a cell: a double width character (emoji) gets both its
 // cells; a narrow icon spreads from its cell into the next one if that is blank
 // (prompts usually put a space after an icon), otherwise it gets just its cell
-static void draw_cell_icon(int icon, int col, int row, int wide, int next_is_blank)
+static void draw_cell_icon(struct ssheven_console* con, int icon, int col, int row, int wide, int next_is_blank)
 {
-	Rect area = cell_rect(col, row, con.win->portRect);
-	int spread = !wide && next_is_blank && col + 1 < con.size_x;
+	Rect area = cell_rect(con, col, row, con->win->portRect);
+	int spread = !wide && next_is_blank && col + 1 < con->size_x;
 
-	if ((wide || spread) && col + 1 < con.size_x) area.right += con.cell_width;
+	if ((wide || spread) && col + 1 < con->size_x) area.right += con->cell_width;
 
-	draw_glyph_icon(icon, &area, spread);
+	draw_glyph_icon(con, icon, &area, spread);
 }
 
 // the color to draw an icon in: its own color (for emoji), unless that would
@@ -434,34 +421,34 @@ void draw_powerline_shape(uint32_t glyph, const Rect* cell)
 	}
 }
 
-void point_to_cell(Point p, int* x, int* y)
+static void point_to_cell(struct ssheven_console* con, Point p, int* x, int* y)
 {
-	*x = p.h / con.cell_width;
-	*y = p.v / con.cell_height;
+	*x = p.h / con->cell_width;
+	*y = p.v / con->cell_height;
 
-	if (*x > con.size_x) *x = con.size_x;
-	if (*y > con.size_y) *y = con.size_y;
+	if (*x > con->size_x) *x = con->size_x;
+	if (*y > con->size_y) *y = con->size_y;
 }
 
-void clear_selection(void)
+void clear_selection(struct ssheven_console* con)
 {
-	con.select_start_x = -1;
-	con.select_start_y = -1;
-	con.select_end_x = -1;
-	con.select_end_y = -1;
+	con->select_start_x = -1;
+	con->select_start_y = -1;
+	con->select_end_x = -1;
+	con->select_end_y = -1;
 }
 
-void damage_selection(void)
+static void damage_selection(struct ssheven_console* con)
 {
 	// damage all rows that have part of the selection (TODO make this better)
-	Rect topleft = cell_rect(0, MIN(con.select_start_y, con.select_end_y), (con.win->portRect));
-	Rect bottomright = cell_rect(con.size_x, MAX(con.select_start_y, con.select_end_y), (con.win->portRect));
+	Rect topleft = cell_rect(con, 0, MIN(con->select_start_y, con->select_end_y), (con->win->portRect));
+	Rect bottomright = cell_rect(con, con->size_x, MAX(con->select_start_y, con->select_end_y), (con->win->portRect));
 
 	UnionRect(&topleft, &bottomright, &topleft);
-	inval_console_rect(&topleft);
+	inval_console_rect(con, &topleft);
 }
 
-void update_selection_end(void)
+static void update_selection_end(struct ssheven_console* con)
 {
 	static int last_mouse_cell_x = -1;
 	static int last_mouse_cell_y = -1;
@@ -472,30 +459,30 @@ void update_selection_end(void)
 	Point new_mouse;
 
 	GetMouse(&new_mouse);
-	point_to_cell(new_mouse, &new_mouse_cell_x, &new_mouse_cell_y);
+	point_to_cell(con, new_mouse, &new_mouse_cell_x, &new_mouse_cell_y);
 
 	// only damage the selection if the mouse has moved outside of the last cell
 	if (last_mouse_cell_x != new_mouse_cell_x || last_mouse_cell_y != new_mouse_cell_y)
 	{
 		// damage the old selection
-		damage_selection();
+		damage_selection(con);
 
-		con.select_end_x = new_mouse_cell_x;
-		con.select_end_y = new_mouse_cell_y;
+		con->select_end_x = new_mouse_cell_x;
+		con->select_end_y = new_mouse_cell_y;
 
 		last_mouse_cell_x = new_mouse_cell_x;
 		last_mouse_cell_y = new_mouse_cell_y;
 
 		// damage the new selection
-		damage_selection();
+		damage_selection(con);
 	}
 }
 
-inline void prev(int* x, int* y)
+static inline void prev(struct ssheven_console* con, int* x, int* y)
 {
 	if (*x == 0)
 	{
-		*x = con.size_x - 1;
+		*x = con->size_x - 1;
 		*y = (*y) - 1;
 	}
 	else
@@ -504,9 +491,9 @@ inline void prev(int* x, int* y)
 	}
 }
 
-inline void next(int* x, int* y)
+static inline void next(struct ssheven_console* con, int* x, int* y)
 {
-	if (*x == con.size_x -1)
+	if (*x == con->size_x -1)
 	{
 		*x = 0;
 		*y = (*y) + 1;
@@ -517,13 +504,13 @@ inline void next(int* x, int* y)
 	}
 }
 
-void select_word(void)
+static void select_word(struct ssheven_console* con)
 {
 	Point mouse;
 	GetMouse(&mouse);
 
 	VTermPos pos;
-	point_to_cell(mouse, &pos.col, &pos.row);
+	point_to_cell(con, mouse, &pos.col, &pos.row);
 	pos.col++;
 
 	char c;
@@ -533,31 +520,31 @@ void select_word(void)
 	// scan backwards from mouse click point
 	while (!(pos.col == 0 && pos.row == 0))
 	{
-		prev(&pos.col, &pos.row);
+		prev(con, &pos.col, &pos.row);
 
-		vterm_screen_get_cell(con.vts, pos, &vtsc);
+		vterm_screen_get_cell(con->vts, pos, &vtsc);
 
 		// TODO FIXME not really unicode safe
 		c = (char)vtsc.chars[0];
 		if (c == '\0' || c == ' ')
 		{
-			next(&pos.col, &pos.row);
+			next(con, &pos.col, &pos.row);
 			break;
 		}
 	}
 
-	con.select_start_x = pos.col;
-	con.select_start_y = pos.row;
+	con->select_start_x = pos.col;
+	con->select_start_y = pos.row;
 
 	// scan forwards from mouse click point
-	point_to_cell(mouse, &pos.col, &pos.row);
+	point_to_cell(con, mouse, &pos.col, &pos.row);
 	pos.col--;
 
-	while (!(pos.col == con.size_x - 1 && pos.row == con.size_y -1))
+	while (!(pos.col == con->size_x - 1 && pos.row == con->size_y -1))
 	{
-		next(&pos.col, &pos.row);
+		next(con, &pos.col, &pos.row);
 
-		vterm_screen_get_cell(con.vts, pos, &vtsc);
+		vterm_screen_get_cell(con->vts, pos, &vtsc);
 
 		// TODO FIXME not really unicode safe
 		c = (char)vtsc.chars[0];
@@ -567,46 +554,46 @@ void select_word(void)
 		}
 	}
 
-	con.select_end_x = pos.col;
-	con.select_end_y = pos.row;
+	con->select_end_x = pos.col;
+	con->select_end_y = pos.row;
 
-	damage_selection();
+	damage_selection(con);
 }
 
 // p is in window local coordinates
-void mouse_click(Point p, int click)
+void mouse_click(struct ssheven_console* con, Point p, int click)
 {
 	static Point last_click;
 	static unsigned last_click_time = 0;
 
-	con.mouse_state = click;
+	con->mouse_state = click;
 
-	if (con.mouse_mode == CLICK_SEND)
+	if (con->mouse_mode == CLICK_SEND)
 	{
-		int row = p.v / con.cell_height;
-		int col = p.h / con.cell_width;
-		vterm_mouse_move(con.vterm, row, col, VTERM_MOD_NONE);
-		vterm_mouse_button(con.vterm, 1, click, VTERM_MOD_NONE);
+		int row = p.v / con->cell_height;
+		int col = p.h / con->cell_width;
+		vterm_mouse_move(con->vterm, row, col, VTERM_MOD_NONE);
+		vterm_mouse_button(con->vterm, 1, click, VTERM_MOD_NONE);
 	}
-	else if (con.mouse_mode == CLICK_SELECT)
+	else if (con->mouse_mode == CLICK_SELECT)
 	{
 		if (click)
 		{
 			// damage the old selection so it gets wiped from the screen
-			damage_selection();
+			damage_selection(con);
 			last_click = p;
 
 			// if it's a double click
 			if (TickCount() - last_click_time < GetDblTime())
 			{
-				select_word();
+				select_word(con);
 			}
 			else
 			{
-				point_to_cell(p, &con.select_start_x, &con.select_start_y);
-				point_to_cell(p, &con.select_end_x, &con.select_end_y);
+				point_to_cell(con, p, &con->select_start_x, &con->select_start_y);
+				point_to_cell(con, p, &con->select_end_x, &con->select_end_y);
 
-				update_selection_end();
+				update_selection_end(con);
 			}
 
 			last_click_time = TickCount();
@@ -614,26 +601,26 @@ void mouse_click(Point p, int click)
 		else
 		{
 			int a, b, c, d;
-			point_to_cell(last_click, &a, &b);
-			point_to_cell(p, &c, &d);
+			point_to_cell(con, last_click, &a, &b);
+			point_to_cell(con, p, &c, &d);
 
 			// if in same cell, cancel the selection
-			//if (a == c && b == d) clear_selection();
+			//if (a == c && b == d) clear_selection(con);
 
-			//update_selection_end();
+			//update_selection_end(con);
 		}
 	}
 }
 
-size_t get_selection(char** selection)
+size_t get_selection(struct ssheven_console* con, char** selection)
 {
-	if (con.select_start_x == -1 || con.select_start_y == -1)
+	if (con->select_start_x == -1 || con->select_start_y == -1)
 	{
 		*selection = NULL;
 		return 0;
 	}
-	size_t a = (size_t)(con.select_start_x + con.select_start_y * con.size_x);
-	size_t b = (size_t)(con.select_end_x + con.select_end_y * con.size_x);
+	size_t a = (size_t)(con->select_start_x + con->select_start_y * con->size_x);
+	size_t b = (size_t)(con->select_end_x + con->select_end_y * con->size_x);
 
 	size_t len = MAX(a,b) - MIN(a,b) + 1;
 
@@ -644,19 +631,19 @@ size_t get_selection(char** selection)
 		return 0;
 	}
 
-	int start_row = MIN(con.select_start_y, con.select_end_y);
-	int start_col = MIN(con.select_start_x, con.select_end_x);
-	//int end_row = MAX(con.select_start_y, con.select_end_y);
-	//int end_col = MAX(con.select_start_x, con.select_end_x);
+	int start_row = MIN(con->select_start_y, con->select_end_y);
+	int start_col = MIN(con->select_start_x, con->select_end_x);
+	//int end_row = MAX(con->select_start_y, con->select_end_y);
+	//int end_col = MAX(con->select_start_x, con->select_end_x);
 
 	VTermPos pos = {.row = start_row, .col = start_col-1};
 	VTermScreenCell vtsc = {0};
 
 	for(size_t i = 0; i < len; i++)
 	{
-		next(&pos.col, &pos.row);
+		next(con, &pos.col, &pos.row);
 
-		vterm_screen_get_cell(con.vts, pos, &vtsc);
+		vterm_screen_get_cell(con->vts, pos, &vtsc);
 
 		// TODO FIXME not really unicode safe
 		output[i] = (char)vtsc.chars[0];
@@ -670,23 +657,23 @@ size_t get_selection(char** selection)
 }
 
 // TODO: find a way to render this once and then just paste it on
-inline void draw_resize_corner(void)
+static inline void draw_resize_corner(struct ssheven_console* con)
 {
 	// draw the grow icon in the bottom right corner, but not the scroll bars
 	// yes, this is really awkward
-	MacRegion bottom_right_corner = { 10, con.win->portRect};
+	MacRegion bottom_right_corner = { 10, con->win->portRect};
 	MacRegion* brc = &bottom_right_corner;
-	MacRegion** old = con.win->clipRgn;
+	MacRegion** old = con->win->clipRgn;
 
 	bottom_right_corner.rgnBBox.top = bottom_right_corner.rgnBBox.bottom - 15;
 	bottom_right_corner.rgnBBox.left = bottom_right_corner.rgnBBox.right - 15;
 
-	con.win->clipRgn = &brc;
-	DrawGrowIcon(con.win);
-	con.win->clipRgn = old;
+	con->win->clipRgn = &brc;
+	DrawGrowIcon(con->win);
+	con->win->clipRgn = old;
 }
 
-void draw_screen_color(Rect* r)
+static void draw_screen_color(struct ssheven_console* con, Rect* r)
 {
 	// don't clobber font settings
 	short save_font      = qd.thePort->txFont;
@@ -707,14 +694,14 @@ void draw_screen_color(Rect* r)
 	int i = 0;
 
 	// only draw selection if we're not in clicky mode
-	if (con.mouse_mode == CLICK_SELECT)
+	if (con->mouse_mode == CLICK_SELECT)
 	{
-		if (con.mouse_state) update_selection_end();
+		if (con->mouse_state) update_selection_end(con);
 
-		if (con.select_start_x != -1)
+		if (con->select_start_x != -1)
 		{
-			int a = con.select_start_x + con.select_start_y * con.size_x;
-			int b = con.select_end_x + con.select_end_y * con.size_x;
+			int a = con->select_start_x + con->select_start_y * con->size_x;
+			int b = con->select_end_x + con->select_end_y * con->size_x;
 
 			if (a < b)
 			{
@@ -732,31 +719,31 @@ void draw_screen_color(Rect* r)
 	VTermScreenCell vtsc = {0};
 	VTermPos pos = {.row = 0, .col = 0};
 
-	char row_text[con.size_x];
-	uint32_t row_shape[con.size_x];
-	signed char row_icon[con.size_x];
-	uint32_t row_icon_color[con.size_x];
-	char row_wide[con.size_x];
-	draw_color row_shape_color[con.size_x];
-	draw_color row_bg[con.size_x];
+	char row_text[con->size_x];
+	uint32_t row_shape[con->size_x];
+	signed char row_icon[con->size_x];
+	uint32_t row_icon_color[con->size_x];
+	char row_wide[con->size_x];
+	draw_color row_shape_color[con->size_x];
+	draw_color row_bg[con->size_x];
 	Rect run_rect;
-	short vertical_offset = (short)(r->top + con.cell_height - font_offset + 2);
+	short vertical_offset = (short)(r->top + con->cell_height - font_offset + 2);
 	short run_start_col, run_length;
 	short run_face, next_face;
 	draw_color run_fg, run_bg;
 	draw_color next_fg, next_bg;
 
-	for (pos.row = 0; pos.row < con.size_y; pos.row++)
+	for (pos.row = 0; pos.row < con->size_y; pos.row++)
 	{
 		run_length = 0;
 		run_start_col = 0;
-		run_rect = cell_rect(0, pos.row, con.win->portRect);
+		run_rect = cell_rect(con, 0, pos.row, con->win->portRect);
 		run_fg = run_bg = 0;
 		run_face = normal;
 
-		for (pos.col = 0; pos.col < con.size_x; pos.col++)
+		for (pos.col = 0; pos.col < con->size_x; pos.col++)
 		{
-			vterm_screen_get_cell(con.vts, pos, &vtsc);
+			vterm_screen_get_cell(con->vts, pos, &vtsc);
 
 			uint32_t glyph = vtsc.chars[0];
 			row_shape[pos.col] = 0;
@@ -781,8 +768,8 @@ void draw_screen_color(Rect* r)
 				row_text[pos.col] = cell_to_char(&vtsc);
 			}
 
-			next_fg = resolve_color(&vtsc.fg, 0);
-			next_bg = resolve_color(&vtsc.bg, 1);
+			next_fg = resolve_color(con, &vtsc.fg, 0);
+			next_bg = resolve_color(con, &vtsc.bg, 1);
 
 			if (vtsc.attrs.reverse ^ (i < select_end && i >= select_start))
 			{
@@ -819,12 +806,12 @@ void draw_screen_color(Rect* r)
 
 				// then start a new run at this cell
 				run_start_col = (short)pos.col;
-				run_rect = cell_rect(pos.col, pos.row, con.win->portRect);
+				run_rect = cell_rect(con, pos.col, pos.row, con->win->portRect);
 				run_length = 0;
 			}
 			else if (run_length > 0)
 			{
-				run_rect.right += con.cell_width;
+				run_rect.right += con->cell_width;
 			}
 
 			run_fg = next_fg;
@@ -844,32 +831,32 @@ void draw_screen_color(Rect* r)
 		DrawText(row_text, run_start_col, run_length);
 
 		// then any powerline separators and icons on top
-		for (int col = 0; col < con.size_x; col++)
+		for (int col = 0; col < con->size_x; col++)
 		{
 			if (row_shape[col])
 			{
-				Rect cell = cell_rect(col, pos.row, con.win->portRect);
+				Rect cell = cell_rect(con, col, pos.row, con->win->portRect);
 				apply_fg(row_shape_color[col]);
 				draw_powerline_shape(row_shape[col], &cell);
 			}
 			else if (row_icon[col] >= 0)
 			{
-				int next_is_blank = col + 1 < con.size_x && row_text[col + 1] == ' '
+				int next_is_blank = col + 1 < con->size_x && row_text[col + 1] == ' '
 					&& row_shape[col + 1] == 0 && row_icon[col + 1] < 0
 					&& row_bg[col + 1] == row_bg[col];
 
 				apply_fg(icon_color(row_icon_color[col], row_shape_color[col], row_bg[col]));
-				draw_cell_icon(row_icon[col], col, pos.row, row_wide[col], next_is_blank);
+				draw_cell_icon(con, row_icon[col], col, pos.row, row_wide[col], next_is_blank);
 			}
 		}
 
-		vertical_offset += con.cell_height;
+		vertical_offset += con->cell_height;
 	}
 
 	// do the cursor if needed
-	if (con.cursor_state && con.cursor_visible)
+	if (con->cursor_state && con->cursor_visible)
 	{
-		Rect cursor = cell_rect(con.cursor_x, con.cursor_y, con.win->portRect);
+		Rect cursor = cell_rect(con, con->cursor_x, con->cursor_y, con->win->portRect);
 		InvertRect(&cursor);
 	}
 
@@ -878,20 +865,20 @@ void draw_screen_color(Rect* r)
 	TextFace(save_font_face);
 	restore_colors(&save_font_colors);
 
-	draw_resize_corner();
+	draw_resize_corner(con);
 }
 
-void erase_row(int i)
+static void erase_row(struct ssheven_console* con, int i)
 {
-	Rect left = cell_rect(0, i, (con.win->portRect));
-	Rect right = cell_rect(con.size_x, i, (con.win->portRect));
+	Rect left = cell_rect(con, 0, i, (con->win->portRect));
+	Rect right = cell_rect(con, con->size_x, i, (con->win->portRect));
 	right.right -= 8;
 
 	UnionRect(&left, &right, &left);
 	EraseRect(&left);
 }
 
-void draw_screen_fast(Rect* r)
+static void draw_screen_fast(struct ssheven_console* con, Rect* r)
 {
 	// don't clobber font settings
 	short save_font      = qd.thePort->txFont;
@@ -911,14 +898,14 @@ void draw_screen_fast(Rect* r)
 	int select_end = -1;
 	int i = 0;
 
-	if (con.mouse_mode == CLICK_SELECT)
+	if (con->mouse_mode == CLICK_SELECT)
 	{
-		if (con.mouse_state) update_selection_end();
+		if (con->mouse_state) update_selection_end(con);
 
-		if (con.select_start_x != -1)
+		if (con->select_start_x != -1)
 		{
-			int a = con.select_start_x + con.select_start_y * con.size_x;
-			int b = con.select_end_x + con.select_end_y * con.size_x;
+			int a = con->select_start_x + con->select_start_y * con->size_x;
+			int b = con->select_end_x + con->select_end_y * con->size_x;
 
 			if (a < b)
 			{
@@ -935,23 +922,23 @@ void draw_screen_fast(Rect* r)
 
 	VTermPos pos = {.row = 0, .col = 0};
 
-	char row_text[con.size_x];
-	char row_invert[con.size_x];
-	signed char row_icon[con.size_x];
-	char row_wide[con.size_x];
+	char row_text[con->size_x];
+	char row_invert[con->size_x];
+	signed char row_icon[con->size_x];
+	char row_wide[con->size_x];
 	Rect cr;
 
 	VTermScreenCell here = {0};
 
-	short vertical_offset = (short)(r->top + con.cell_height - font_offset + 2);
+	short vertical_offset = (short)(r->top + con->cell_height - font_offset + 2);
 
-	for (pos.row = 0; pos.row < con.size_y; pos.row++)
+	for (pos.row = 0; pos.row < con->size_y; pos.row++)
 	{
-		erase_row(pos.row);
+		erase_row(con, pos.row);
 
-		for (pos.col = 0; pos.col < con.size_x; pos.col++)
+		for (pos.col = 0; pos.col < con->size_x; pos.col++)
 		{
-			vterm_screen_get_cell(con.vts, pos, &here);
+			vterm_screen_get_cell(con->vts, pos, &here);
 
 			uint32_t glyph = here.chars[0];
 			const struct glyph_icon_mapping* icon = (glyph > 127) ? glyph_icon_lookup(glyph) : NULL;
@@ -968,34 +955,34 @@ void draw_screen_fast(Rect* r)
 		}
 
 		MoveTo(r->left + 2, vertical_offset);
-		DrawText(row_text, 0, con.size_x);
+		DrawText(row_text, 0, con->size_x);
 
-		for (int col = 0; col < con.size_x; col++)
+		for (int col = 0; col < con->size_x; col++)
 		{
 			if (row_icon[col] >= 0)
 			{
-				int next_is_blank = col + 1 < con.size_x && row_text[col + 1] == ' '
+				int next_is_blank = col + 1 < con->size_x && row_text[col + 1] == ' '
 					&& row_icon[col + 1] < 0 && row_invert[col + 1] == row_invert[col];
 
-				draw_cell_icon(row_icon[col], col, pos.row, row_wide[col], next_is_blank);
+				draw_cell_icon(con, row_icon[col], col, pos.row, row_wide[col], next_is_blank);
 			}
 		}
 
-		for (int i = 0; i < con.size_x; i++)
+		for (int i = 0; i < con->size_x; i++)
 		{
 			if (row_invert[i])
 			{
-				cr = cell_rect(i, pos.row, con.win->portRect);
+				cr = cell_rect(con, i, pos.row, con->win->portRect);
 				InvertRect(&cr);
 			}
 		}
-		vertical_offset += con.cell_height;
+		vertical_offset += con->cell_height;
 	}
 
 	// do the cursor if needed
-	if (con.cursor_state && con.cursor_visible)
+	if (con->cursor_state && con->cursor_visible)
 	{
-		Rect cursor = cell_rect(con.cursor_x, con.cursor_y, con.win->portRect);
+		Rect cursor = cell_rect(con, con->cursor_x, con->cursor_y, con->win->portRect);
 		InvertRect(&cursor);
 	}
 
@@ -1004,42 +991,34 @@ void draw_screen_fast(Rect* r)
 	TextFace(save_font_face);
 	restore_colors(&save_font_colors);
 
-	//draw_resize_corner();
+	//draw_resize_corner(con);
 }
 
-void draw_screen(Rect* r)
+void draw_screen(struct ssheven_console* con, Rect* r)
 {
 	GrafPtr old_port;
 	GetPort(&old_port);
-	SetPort(con.win);
+	SetPort(con->win);
 
 	if (prefs.display_mode == FASTEST)
 	{
-		draw_screen_fast(r);
+		draw_screen_fast(con, r);
 	}
 	else
 	{
-		draw_screen_color(r);
+		draw_screen_color(con, r);
 	}
 
 	SetPort(old_port);
 }
 
-void ruler(Rect* r)
-{
-	char itoc[] = {'0','1','2','3','4','5','6','7','8','9'};
-
-	for (int x = 0; x < con.size_x; x++)
-		for (int y = 0; y < con.size_y; y++)
-			draw_char(x, y, r, itoc[x%10]);
-}
 
 int is_printable(char c)
 {
 	if (c >= 32 && c <= 126) return 1; else return 0;
 }
 
-void print_int(int d)
+static void print_int(struct ssheven_console* con, int d)
 {
 	char itoc[] = {'0','1','2','3','4','5','6','7','8','9'};
 
@@ -1067,11 +1046,13 @@ void print_int(int d)
 
 	if (negative) buffer[i] = '-';
 
-	print_string(buffer+i+1-negative);
+	print_string(con, buffer+i+1-negative);
 }
 
-void printf_i(const char* str, ...)
+// print to a session's terminal
+void printf_i(struct session* s, const char* str, ...)
 {
+	struct ssheven_console* con = &s->con;
 	va_list args;
 	va_start(args, str);
 
@@ -1083,23 +1064,23 @@ void printf_i(const char* str, ...)
 			switch (*str)
 			{
 				case 'd':
-					print_int(va_arg(args, int));
+					print_int(con, va_arg(args, int));
 					break;
 				case 's':
-					print_string(va_arg(args, char*));
+					print_string(con, va_arg(args, char*));
 					break;
 				case '\0':
-					vterm_input_write(con.vterm, str-1, 1);
+					vterm_input_write(con->vterm, str-1, 1);
 					break;
 				default:
 					va_arg(args, int); // ignore
-					vterm_input_write(con.vterm, str-1, 2);
+					vterm_input_write(con->vterm, str-1, 2);
 					break;
 			}
 		}
 		else
 		{
-			vterm_input_write(con.vterm, str, 1);
+			vterm_input_write(con->vterm, str, 1);
 		}
 
 		str++;
@@ -1110,6 +1091,7 @@ void printf_i(const char* str, ...)
 
 int bell(void* user)
 {
+	(void)user;
 	if (prefs.audible_bell) SysBeep(30);
 
 	return 1;
@@ -1117,32 +1099,38 @@ int bell(void* user)
 
 int movecursor(VTermPos pos, VTermPos oldpos, int visible, void *user)
 {
+	struct ssheven_console* con = user;
+
 	// if the cursor is dark, invalidate that location
-	if (con.cursor_state == 1)
+	if (con->cursor_state == 1)
 	{
-		Rect inval = cell_rect(con.cursor_x, con.cursor_y, (con.win->portRect));
-		inval_console_rect(&inval);
+		Rect inval = cell_rect(con, con->cursor_x, con->cursor_y, (con->win->portRect));
+		inval_console_rect(con, &inval);
 	}
 
-	con.cursor_x = pos.col;
-	con.cursor_y = pos.row;
+	con->cursor_x = pos.col;
+	con->cursor_y = pos.row;
 
 	return 1;
 }
 
 int damage(VTermRect rect, void *user)
 {
-	Rect topleft = cell_rect(rect.start_col, rect.start_row, (con.win->portRect));
-	Rect bottomright = cell_rect(rect.end_col, rect.end_row, (con.win->portRect));
+	struct ssheven_console* con = user;
+
+	Rect topleft = cell_rect(con, rect.start_col, rect.start_row, (con->win->portRect));
+	Rect bottomright = cell_rect(con, rect.end_col, rect.end_row, (con->win->portRect));
 
 	UnionRect(&topleft, &bottomright, &topleft);
-	inval_console_rect(&topleft);
+	inval_console_rect(con, &topleft);
 
 	return 1;
 }
 
 int settermprop(VTermProp prop, VTermValue *val, void *user)
 {
+	struct ssheven_console* con = user;
+
 	switch (prop)
 	{
 		case VTERM_PROP_TITLE: // string
@@ -1151,13 +1139,13 @@ int settermprop(VTermProp prop, VTermValue *val, void *user)
 			// "bash in erica", doesn't say which machine it is
 			return 1;
 		case VTERM_PROP_CURSORVISIBLE: // bool
-			con.cursor_visible = val->boolean;
+			con->cursor_visible = val->boolean;
 			return 1;
 		case VTERM_PROP_MOUSE: // number
 			// record whether or not the terminal wants mouse clicks
-			con.mouse_mode = (val->number == VTERM_PROP_MOUSE_CLICK) ? CLICK_SEND : CLICK_SELECT;
-			damage_selection();
-			clear_selection();
+			con->mouse_mode = (val->number == VTERM_PROP_MOUSE_CLICK) ? CLICK_SEND : CLICK_SELECT;
+			damage_selection(con);
+			clear_selection(con);
 			return 1;
 		case VTERM_PROP_ALTSCREEN: // bool
 		case VTERM_PROP_ICONNAME: // string
@@ -1173,7 +1161,8 @@ int settermprop(VTermProp prop, VTermValue *val, void *user)
 
 void output_callback(const char *s, size_t len, void *user)
 {
-	ssh_write((char*)s, len);
+	struct ssheven_console* con = user;
+	ssh_write(con->session, (char*)s, len);
 }
 
 const VTermScreenCallbacks vtscrcb =
@@ -1188,24 +1177,12 @@ const VTermScreenCallbacks vtscrcb =
 	.sb_popline = NULL
 };
 
-void font_size_change()
+// measure a character cell in the current font size
+static void measure_cells(struct ssheven_console* con)
 {
-	clear_selection();
-
-	// called from the preferences dialog, so measure and draw in the console
-	GrafPtr old_port;
-	GetPort(&old_port);
-	SetPort(con.win);
-
-	// don't clobber font settings
 	short save_font = qd.thePort->txFont;
 	short save_font_size = qd.thePort->txSize;
 	short save_font_face = qd.thePort->txFace;
-	struct saved_colors save_font_colors;
-	save_colors(&save_font_colors);
-
-	BackColor(prefs.bg_color);
-	ForeColor(prefs.fg_color);
 
 	TextFont(kFontIDMonaco);
 	TextSize(prefs.font_size);
@@ -1214,29 +1191,44 @@ void font_size_change()
 	FontInfo fi = {0};
 	GetFontInfo(&fi);
 
-	con.cell_height = (short)(fi.ascent + fi.descent + fi.leading + 1);
+	con->cell_height = (short)(fi.ascent + fi.descent + fi.leading + 1);
 	font_offset = fi.descent;
 
-	// you'd think this would be the correct way to determine character size
-	// but no
-	//con.cell_width = fi.widMax;
-
-	con.cell_width = CharWidth(' ');
+	// you'd think fi.widMax would be the character width, but no
+	con->cell_width = CharWidth(' ');
 
 	TextFont(save_font);
 	TextSize(save_font_size);
 	TextFace(save_font_face);
+}
 
-	SizeWindow(con.win, (short)(con.cell_width * con.size_x + 4), (short)(con.cell_height * con.size_y + 4), true);
-	EraseRect(&(con.win->portRect));
-	inval_console_rect(&(con.win->portRect));
+void font_size_change(struct ssheven_console* con)
+{
+	clear_selection(con);
+
+	// called from the preferences dialog, so measure and draw in the console
+	GrafPtr old_port;
+	GetPort(&old_port);
+	SetPort(con->win);
+
+	struct saved_colors save_font_colors;
+	save_colors(&save_font_colors);
+
+	BackColor(prefs.bg_color);
+	ForeColor(prefs.fg_color);
+
+	measure_cells(con);
+
+	SizeWindow(con->win, (short)(con->cell_width * con->size_x + 4), (short)(con->cell_height * con->size_y + 4), true);
+	EraseRect(&(con->win->portRect));
+	inval_console_rect(con, &(con->win->portRect));
 
 	restore_colors(&save_font_colors);
 
 	SetPort(old_port);
 }
 
-void reset_console(void)
+void reset_console(struct ssheven_console* con)
 {
 	struct saved_colors save;
 	save_colors(&save);
@@ -1244,14 +1236,14 @@ void reset_console(void)
 	ForeColor(prefs.fg_color);
 	BackColor(prefs.bg_color);
 
-	EraseRect(&con.win->portRect);
+	EraseRect(&con->win->portRect);
 
 	restore_colors(&save);
 
-	con.cursor_x = 0;
-	con.cursor_y = 0;
+	con->cursor_x = 0;
+	con->cursor_y = 0;
 
-	VTermState* vtermstate = vterm_obtain_state(con.vterm);
+	VTermState* vtermstate = vterm_obtain_state(con->vterm);
 	vterm_state_reset(vtermstate, 1);
 
 	VTermColor fg = { .type = VTERM_COLOR_INDEXED };
@@ -1262,79 +1254,84 @@ void reset_console(void)
 
 	vterm_state_set_default_colors(vtermstate, &fg, &bg);
 
-	vterm_output_set_callback(con.vterm, output_callback, NULL);
+	vterm_output_set_callback(con->vterm, output_callback, con);
 
-	con.vts = vterm_obtain_screen(con.vterm);
-	vterm_screen_reset(con.vts, 1);
-	vterm_screen_set_callbacks(con.vts, &vtscrcb, NULL);
+	con->vts = vterm_obtain_screen(con->vterm);
+	vterm_screen_reset(con->vts, 1);
+	vterm_screen_set_callbacks(con->vts, &vtscrcb, con);
 }
 
-void console_setup(void)
+// once, when starting up
+void console_startup(void)
 {
-	// don't clobber font settings
-	short save_font = qd.thePort->txFont;
-	short save_font_size = qd.thePort->txSize;
-	short save_font_face = qd.thePort->txFace;
-
 	detect_color_qd();
+	initialize_unicode_map();
+	initialize_glyph_icons();
+	setup_key_translation();
+}
+
+
+// make a session's terminal window and terminal; returns 0 if there isn't
+// enough memory (nothing is left allocated)
+int console_open(struct session* s, short left, short top)
+{
+	struct ssheven_console* con = &s->con;
+
+	con->session = s;
+	con->size_x = 80;
+	con->size_y = 24;
+	con->select_start_x = con->select_start_y = -1;
+	con->select_end_x = con->select_end_y = -1;
+	con->cursor_visible = 1;
+	con->mouse_mode = CLICK_SELECT;
 
 	struct saved_colors save_font_colors;
 	save_colors(&save_font_colors);
 
-	initialize_unicode_map();
-	initialize_glyph_icons();
+	measure_cells(con);
 
-	BackColor(prefs.bg_color);
-	ForeColor(prefs.fg_color);
-
-	con.size_x = 80;
-	con.size_y = 24;
-
-	TextFont(kFontIDMonaco);
-	TextSize(prefs.font_size);
-	TextFace(normal);
-
-	FontInfo fi = {0};
-	GetFontInfo(&fi);
-
-	con.cell_height = (short)(fi.ascent + fi.descent + fi.leading + 1);
-	font_offset = fi.descent;
-	con.cell_width = CharWidth(' ');
-
-	TextFont(save_font);
-	TextSize(save_font_size);
-	TextFace(save_font_face);
-
-	Rect initial_window_bounds = qd.screenBits.bounds;
-
-	InsetRect(&initial_window_bounds, 20, 20);
-	initial_window_bounds.top += 40;
-
-	initial_window_bounds.bottom = (short)(initial_window_bounds.top + con.cell_height * con.size_y + 4);
-	initial_window_bounds.right = (short)(initial_window_bounds.left + con.cell_width * con.size_x + 4);
+	Rect bounds;
+	bounds.left = left;
+	bounds.top = top;
+	bounds.bottom = (short)(top + con->cell_height * con->size_y + 4);
+	bounds.right = (short)(left + con->cell_width * con->size_x + 4);
 
 	ConstStr255Param title = (ConstStr255Param)"\pssheven " SSHEVEN_VERSION;
 
 	// a color window can show any RGB color; a plain one only the eight basic ones
 	WindowPtr win;
 	if (has_color_qd)
-		win = (WindowPtr)NewCWindow(NULL, &initial_window_bounds, title, true, documentProc, (WindowPtr)-1, true, 0);
+		win = (WindowPtr)NewCWindow(NULL, &bounds, title, true, documentProc, (WindowPtr)-1, true, (long)s);
 	else
-		win = NewWindow(NULL, &initial_window_bounds, title, true, documentProc, (WindowPtr)-1, true, 0);
+		win = NewWindow(NULL, &bounds, title, true, documentProc, (WindowPtr)-1, true, (long)s);
 
-	Rect portRect = win->portRect;
+	if (win == NULL)
+	{
+		restore_colors(&save_font_colors);
+		return 0;
+	}
 
 	SetPort(win);
-	EraseRect(&portRect);
+	BackColor(prefs.bg_color);
+	ForeColor(prefs.fg_color);
+	EraseRect(&win->portRect);
 
-	con.win = win;
+	con->win = win;
 
-	con.cursor_x = 0;
-	con.cursor_y = 0;
+	con->cursor_x = 0;
+	con->cursor_y = 0;
 
-	con.vterm = vterm_new(con.size_y, con.size_x);
-	vterm_set_utf8(con.vterm, 1);
-	VTermState* vtermstate = vterm_obtain_state(con.vterm);
+	con->vterm = vterm_new(con->size_y, con->size_x);
+	if (con->vterm == NULL)
+	{
+		DisposeWindow(win);
+		con->win = NULL;
+		set_console_port();
+		return 0;
+	}
+
+	vterm_set_utf8(con->vterm, 1);
+	VTermState* vtermstate = vterm_obtain_state(con->vterm);
 	vterm_state_reset(vtermstate, 1);
 
 	VTermColor fg = { .type = VTERM_COLOR_INDEXED };
@@ -1345,27 +1342,40 @@ void console_setup(void)
 
 	vterm_state_set_default_colors(vtermstate, &fg, &bg);
 
-	vterm_output_set_callback(con.vterm, output_callback, NULL);
+	vterm_output_set_callback(con->vterm, output_callback, con);
 
-	con.vts = vterm_obtain_screen(con.vterm);
+	con->vts = vterm_obtain_screen(con->vterm);
 
 	// full screen programs (vim, htop, less) switch to the alternate screen
 	// and back when they exit, restoring what was there before; libvterm only
 	// does that switch if the alternate screen's buffer exists
-	vterm_screen_enable_altscreen(con.vts, 1);
+	vterm_screen_enable_altscreen(con->vts, 1);
 
-	vterm_screen_reset(con.vts, 1);
-	vterm_screen_set_callbacks(con.vts, &vtscrcb, NULL);
-
-	setup_key_translation();
+	vterm_screen_reset(con->vts, 1);
+	vterm_screen_set_callbacks(con->vts, &vtscrcb, con);
 
 	restore_colors(&save_font_colors);
+	return 1;
+}
+
+// free a session's terminal and close its window
+void console_close(struct ssheven_console* con)
+{
+	if (con->vterm != NULL) vterm_free(con->vterm);
+	con->vterm = NULL;
+	con->vts = NULL;
+
+	if (con->win != NULL) DisposeWindow(con->win);
+	con->win = NULL;
+
+	// the current port may have been the window
+	set_console_port();
 }
 
 // TODO: make this update all the cells with the default colors
-void update_console_colors(void)
+void update_console_colors(struct ssheven_console* con)
 {
-	VTermState* vtermstate = vterm_obtain_state(con.vterm);
+	VTermState* vtermstate = vterm_obtain_state(con->vterm);
 
 	VTermColor fg = { .type = VTERM_COLOR_INDEXED };
 	fg.indexed.idx = qd2idx(prefs.fg_color);
@@ -1375,6 +1385,6 @@ void update_console_colors(void)
 
 	vterm_state_set_default_colors(vtermstate, &fg, &bg);
 
-	inval_console_rect(&(con.win->portRect));
+	inval_console_rect(con, &(con->win->portRect));
 }
 

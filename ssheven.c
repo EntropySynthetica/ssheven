@@ -25,29 +25,72 @@
 
 #include <stdio.h>
 
-// sinful globals
-struct ssheven_console con = { NULL, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, CLICK_SELECT, NULL, NULL };
-struct ssheven_ssh_connection ssh_con = { NULL, NULL, kOTInvalidEndpointRef, NULL, NULL };
 struct preferences prefs;
 
-enum THREAD_COMMAND read_thread_command = WAIT;
-enum THREAD_STATE read_thread_state = UNINITIALIZED;
+// every open session (terminal window), newest first
+struct session* sessions = NULL;
 
-// the network read thread, so we can wait for it to finish before quitting
-static ThreadID read_thread_id = kNoThreadID;
-
-// whether the read thread exists (connecting, connected or closing)
-static int read_thread_running(void)
+// whether a session's network thread exists (connecting, connected or closing)
+static int read_thread_running(struct session* s)
 {
 	ThreadState state;
 
-	if (read_thread_id == kNoThreadID) return 0;
+	if (s == NULL || s->thread == kNoThreadID) return 0;
 
 	// the Thread Manager disposes of threads when they return
-	if (GetThreadState(read_thread_id, &state) == noErr) return 1;
+	if (GetThreadState(s->thread, &state) == noErr) return 1;
 
-	read_thread_id = kNoThreadID;
+	s->thread = kNoThreadID;
 	return 0;
+}
+
+struct session* session_for_window(WindowPtr w)
+{
+	if (w == NULL) return NULL;
+
+	for (struct session* s = sessions; s != NULL; s = s->next)
+	{
+		if (s->con.win == w) return s;
+	}
+
+	return NULL;
+}
+
+// the session whose window is in front, if any
+static struct session* front_session(void)
+{
+	return session_for_window(FrontWindow());
+}
+
+// Dialogs make themselves the current port, and disposing one leaves the
+// current port pointing at freed memory, so set it to a terminal window (the
+// front one if possible), or the Window Manager's port if there are none.
+void set_console_port(void)
+{
+	struct session* s = front_session();
+	if (s == NULL) s = sessions;
+
+	if (s != NULL && s->con.win != NULL)
+	{
+		SetPort(s->con.win);
+	}
+	else
+	{
+		GrafPtr wm_port;
+		GetWMgrPort(&wm_port);
+		SetPort(wm_port);
+	}
+}
+
+// draw whatever needs drawing in every terminal window
+static void draw_all_sessions(void)
+{
+	for (struct session* s = sessions; s != NULL; s = s->next)
+	{
+		BeginUpdate(s->con.win);
+		draw_screen(&s->con, &(s->con.win->portRect));
+		EndUpdate(s->con.win);
+	}
 }
 
 // whether InitOpenTransport succeeded and still needs a CloseOpenTransport
@@ -83,20 +126,33 @@ void set_window_title(WindowPtr w, const char* c_name, size_t length)
 	SetWTitle(w, pascal_name);
 }
 
-void update_window_title(int connected)
+// copy a pascal string into a C string
+static void pstring_to_c(const char* p, char* out, size_t out_size)
+{
+	size_t len = PSTRLEN(p);
+	if (len >= out_size) len = out_size - 1;
+	memcpy(out, p + 1, len);
+	out[len] = '\0';
+}
+
+void update_window_title(struct session* s)
 {
 	char title[256];
 
-	if (connected)
+	if (s->state == OPEN)
 	{
-		format_current_host_label(title, sizeof(title));
+		char host[256], port[256], user[256];
+		pstring_to_c(s->hostname, host, sizeof(host));
+		pstring_to_c(s->port, port, sizeof(port));
+		pstring_to_c(s->username, user, sizeof(user));
+		format_host_label(title, sizeof(title), host, port, user);
 	}
 	else
 	{
 		snprintf(title, sizeof(title), "ssheven %s", SSHEVEN_VERSION);
 	}
 
-	set_window_title(con.win, title, strlen(title));
+	set_window_title(s->con.win, title, strlen(title));
 }
 
 void set_terminal_string(void)
@@ -154,7 +210,7 @@ int save_prefs(void)
 	// make an FSSpec for the new file we want to make
 	if (ok)
 	{
-		e = FSMakeFSSpec(foundVRefNum, foundDirID, PREFERENCES_FILENAME, &pref_file);
+		e = FSMakeFSSpec(foundVRefNum, foundDirID, (ConstStr255Param)PREFERENCES_FILENAME, &pref_file);
 
 		// if the file exists, delete it
 		if (e == noErr) FSpDelete(&pref_file);
@@ -444,8 +500,10 @@ void display_about_box(void)
 	set_console_port();
 }
 
-void ssh_paste(void)
+void ssh_paste(struct session* s)
 {
+	if (s == NULL) return;
+
 	// GetScrap requires a handle, not a raw buffer
 	// it will increase the size of the handle if needed
 	Handle buf = NewHandle(256);
@@ -457,17 +515,19 @@ void ssh_paste(void)
 	{
 		// sending allocates memory, which could move an unlocked handle
 		HLock(buf);
-		ssh_write_all(*buf, (size_t)r);
+		ssh_write_all(s, *buf, (size_t)r);
 		HUnlock(buf);
 	}
 
 	DisposeHandle(buf);
 }
 
-void ssh_copy(void)
+void ssh_copy(struct session* s)
 {
+	if (s == NULL) return;
+
 	char* selection = NULL;
-	size_t len = get_selection(&selection);
+	size_t len = get_selection(&s->con, &selection);
 	if (selection == NULL || len == 0)
 	{
 		free(selection);
@@ -475,10 +535,10 @@ void ssh_copy(void)
 	}
 
 	OSStatus e = ZeroScrap();
-	if (e != noErr) printf_i("Failed to ZeroScrap!");
+	if (e != noErr) printf_i(s, "Failed to ZeroScrap!");
 
 	e = PutScrap((unsigned long)len, 'TEXT', selection);
-	if (e != noErr) printf_i("Failed to PutScrap!");
+	if (e != noErr) printf_i(s, "Failed to PutScrap!");
 
 	free(selection);
 }
@@ -617,7 +677,7 @@ void preferences_window(void)
 		if (new_font_size != prefs.font_size)
 		{
 			prefs.font_size = new_font_size;
-			font_size_change();
+			for (struct session* s = sessions; s != NULL; s = s->next) font_size_change(&s->con);
 		}
 
 		save_prefs();
@@ -626,13 +686,30 @@ void preferences_window(void)
 		prefs.fg_color = save_fg;
 
 		// TODO: make this actually fix all colors in vterm
-		update_console_colors();
+		for (struct session* s = sessions; s != NULL; s = s->next) update_console_colors(&s->con);
 	}
 
 	// clean it up
 	DisposeDialog(dlg);
 	set_console_port();
 	FlushEvents(everyEvent, 0);
+}
+
+// File > Connect... (ask_host) or a saved host: connect in the front window
+static void connect_front(int ask_host)
+{
+	struct session* s = front_session();
+	if (s == NULL || read_thread_running(s)) return;
+
+	int ok = ask_host ? connect(s) : connect_to_saved_host(s);
+	if (!ok) disconnect(s);
+}
+
+// File > Disconnect: also cancels a connection that's still being made
+static void disconnect_front(void)
+{
+	struct session* s = front_session();
+	if (s != NULL && read_thread_running(s)) disconnect(s);
 }
 
 // returns 1 if quit selected, else 0
@@ -658,27 +735,21 @@ int process_menu_select(long result)
 			break;
 
 		case MENU_FILE:
-			if (item == 1)
-			{
-				if (connect() == 0) disconnect();
-			}
-			if (item == 2) disconnect();
+			if (item == 1) connect_front(1);
+			if (item == 2) disconnect_front();
 			if (item == 4) preferences_window();
 			if (item == 6) exit = 1;
 			break;
 
 		case MENU_EDIT:
-			if (item == 4) ssh_copy();
-			if (item == 5) ssh_paste();
+			if (item == 4) ssh_copy(front_session());
+			if (item == 5) ssh_paste(front_session());
 			break;
 
 		case MENU_HOSTS:
 		case MENU_HOSTS_REMOVE:
 			// choosing a saved host puts it in prefs
-			if (hosts_menu_select(menu, item) && !read_thread_running())
-			{
-				if (connect_to_saved_host() == 0) disconnect();
-			}
+			if (hosts_menu_select(menu, item)) connect_front(0);
 			break;
 
 		default:
@@ -701,10 +772,13 @@ static int enough_memory_for_size(int cols, int rows)
 	return MaxBlock() > buffer_bytes + reserve && FreeMem() > 2 * buffer_bytes + reserve;
 }
 
-void resize_con_window(WindowPtr eventWin, EventRecord event)
+void resize_con_window(struct session* s, EventRecord event)
 {
-	clear_selection();
-	set_console_port();
+	struct ssheven_console* con = &s->con;
+	WindowPtr eventWin = con->win;
+
+	clear_selection(con);
+	SetPort(eventWin);
 
 	// TODO: put this somewhere else
 	// limits on window size
@@ -712,10 +786,10 @@ void resize_con_window(WindowPtr eventWin, EventRecord event)
 	// bottom = max vertical
 	// left = min horizontal
 	// right = max horizontal
-	Rect window_limits = { .top = con.cell_height*2 + 2,
-		.bottom = con.cell_height*100 + 2,
-		.left = con.cell_width*10 + 4,
-		.right = con.cell_width*200 + 4 };
+	Rect window_limits = { .top = con->cell_height*2 + 2,
+		.bottom = con->cell_height*100 + 2,
+		.left = con->cell_width*10 + 4,
+		.right = con->cell_width*200 + 4 };
 
 	long growResult = GrowWindow(eventWin, event.where, &window_limits);
 
@@ -725,11 +799,11 @@ void resize_con_window(WindowPtr eventWin, EventRecord event)
 		int width = growResult & 0xFFFF;
 
 		// 'snap' to a size that won't have extra pixels not in a cell
-		short next_height = height - ((height - 4) % con.cell_height);
-		short next_width = width - ((width - 4) % con.cell_width);
+		short next_height = height - ((height - 4) % con->cell_height);
+		short next_width = width - ((width - 4) % con->cell_width);
 
-		short next_size_x = (next_width - 4)/con.cell_width;
-		short next_size_y = (next_height - 2)/con.cell_height;
+		short next_size_x = (next_width - 4)/con->cell_width;
+		short next_size_y = (next_height - 2)/con->cell_height;
 
 		if (!enough_memory_for_size(next_size_x, next_size_y))
 		{
@@ -738,17 +812,16 @@ void resize_con_window(WindowPtr eventWin, EventRecord event)
 		}
 
 		SizeWindow(eventWin, next_width, next_height, true);
-		EraseRect(&(con.win->portRect));
-		InvalRect(&(con.win->portRect));
+		EraseRect(&(con->win->portRect));
+		InvalRect(&(con->win->portRect));
 
-		con.size_x = next_size_x;
-		con.size_y = next_size_y;
+		con->size_x = next_size_x;
+		con->size_y = next_size_y;
 
-		vterm_set_size(con.vterm, con.size_y, con.size_x);
+		vterm_set_size(con->vterm, con->size_y, con->size_x);
 
-		// the read thread tells the server, if we're connected: the main
-		// thread mustn't call into libssh2 while it might be mid-read
-		pty_resize_pending = 1;
+		// the session's network thread tells the server, if connected
+		s->pty_resize_pending = 1;
 	}
 }
 
@@ -756,43 +829,39 @@ int handle_keypress(EventRecord* event)
 {
 	unsigned char c = event->message & charCodeMask;
 
+	// keys go to the front terminal window
+	struct session* s = front_session();
+
 	// if we have a key and command, and it's not autorepeating
 	if (c && event->what != autoKey && event->modifiers & cmdKey)
 	{
 		switch (c)
 		{
 			case 'k':
-				if (!read_thread_running())
-				{
-					if (connect() == 0) disconnect();
-				}
+				connect_front(1);
 				break;
 			case 'd':
-				// also cancels a connection that's still being made
-				if (read_thread_running()) disconnect();
+				disconnect_front();
 				break;
 			case '1': case '2': case '3': case '4': case '5':
 			case '6': case '7': case '8': case '9':
 				// saved hosts in the Hosts menu
-				if (!read_thread_running() && hosts_shortcut((char)c))
-				{
-					if (connect_to_saved_host() == 0) disconnect();
-				}
+				if (hosts_shortcut((char)c)) connect_front(0);
 				break;
 			case 'q':
 				return 1;
 				break;
 			case 'v':
-				ssh_paste();
+				ssh_paste(s);
 				break;
 			case 'c':
-				ssh_copy();
+				ssh_copy(s);
 				break;
 			default:
 				break;
 		}
 	}
-	else if (c)
+	else if (c && s != NULL)
 	{
 		// get the unmodified version of the keypress
 		uint8_t unmodified_key = keycode_to_ascii[(event->message & keyCodeMask)>>8];
@@ -805,7 +874,7 @@ int handle_keypress(EventRecord* event)
 		if (event->modifiers & controlKey && ascii_to_control_code[unmodified_key] != 255)
 		{
 			key = (char)ascii_to_control_code[unmodified_key];
-			ssh_write(&key, 1);
+			ssh_write(s, &key, 1);
 		}
 		else
 		{
@@ -813,7 +882,7 @@ int handle_keypress(EventRecord* event)
 			if (event->modifiers & optionKey && c >= 32 && c <= 126)
 			{
 				key = (char)c;
-				ssh_write(&key, 1);
+				ssh_write(s, &key, 1);
 			}
 			else
 			{
@@ -821,18 +890,18 @@ int handle_keypress(EventRecord* event)
 				if (event->modifiers & optionKey)
 				{
 					key = '\e';
-					ssh_write(&key, 1);
+					ssh_write(s, &key, 1);
 				}
 
 				if (key_to_vterm[c] != VTERM_KEY_NONE)
 				{
 					// doesn't seem like vterm does modifiers properly, so don't bother
-					vterm_keyboard_key(con.vterm, key_to_vterm[c], VTERM_MOD_NONE);
+					vterm_keyboard_key(s->con.vterm, key_to_vterm[c], VTERM_MOD_NONE);
 				}
 				else
 				{
 					key = (char)(event->modifiers & optionKey ? unmodified_key : c);
-					ssh_write(&key, 1);
+					ssh_write(s, &key, 1);
 				}
 			}
 		}
@@ -848,6 +917,9 @@ void event_loop(void)
 	WindowPtr eventWin;
 	Point local_mouse_position;
 
+	// the session a click started in, so the button going up goes there too
+	struct session* mouse_session = NULL;
+
 	// maximum length of time to sleep (in ticks)
 	// GetCaretTime gets the number of ticks between system caret on/off time
 	unsigned long sleep_time = GetCaretTime() / 4;
@@ -858,26 +930,37 @@ void event_loop(void)
 		while (!WaitNextEvent(everyEvent, &event, sleep_time, NULL))
 		{
 			YieldToAnyThread();
-			check_cursor();
 
-			BeginUpdate(con.win);
-			draw_screen(&(con.win->portRect));
-			EndUpdate(con.win);
+			// only the front window's cursor blinks
+			struct session* front = front_session();
+			if (front != NULL) check_cursor(&front->con);
+
+			draw_all_sessions();
 		}
 
 		// might need to toggle our cursor even if we got an event
-		check_cursor();
+		struct session* front = front_session();
+		if (front != NULL) check_cursor(&front->con);
 
 		// handle any GUI events
 		switch (event.what)
 		{
 			case updateEvt:
+			{
 				eventWin = (WindowPtr)event.message;
+				struct session* s = session_for_window(eventWin);
 				BeginUpdate(eventWin);
-				// only the console is ours to draw; for anything else, just
-				// clear the update so it doesn't keep coming back
-				if (eventWin == con.win) draw_screen(&(eventWin->portRect));
+				// only terminal windows are ours to draw; for anything else,
+				// just clear the update so it doesn't keep coming back
+				if (s != NULL) draw_screen(&s->con, &(eventWin->portRect));
 				EndUpdate(eventWin);
+				break;
+			}
+
+			case activateEvt:
+				// the Hosts menu follows the front window's connection
+				front = front_session();
+				hosts_menu_update(front != NULL && read_thread_running(front));
 				break;
 
 			case keyDown:
@@ -886,24 +969,23 @@ void event_loop(void)
 				break;
 
 			case mouseDown:
-				switch(FindWindow(event.where, &eventWin))
+			{
+				short part = FindWindow(event.where, &eventWin);
+				struct session* s = session_for_window(eventWin);
+
+				switch (part)
 				{
 					case inDrag:
 						// allow the window to be dragged anywhere on any monitor
-						// hmmm... which of these is better???
 						DragWindow(eventWin, event.where, &(*(GetGrayRgn()))->rgnBBox);
-						//	DragWindow(eventWin, event.where, &(*qd.thePort->visRgn)->rgnBBox);
 						break;
 
 					case inGrow:
-						resize_con_window(eventWin, event);
+						if (s != NULL) resize_con_window(s, event);
 						break;
 
 					case inGoAway:
-						{
-							if (TrackGoAway(eventWin, event.where))
-								exit_event_loop = 1;
-						}
+						if (TrackGoAway(eventWin, event.where)) exit_event_loop = 1;
 						break;
 
 					case inMenuBar:
@@ -916,18 +998,33 @@ void event_loop(void)
 						break;
 
 					case inContent:
-						GetMouse(&local_mouse_position);
-						mouse_click(local_mouse_position, true);
+						if (eventWin != FrontWindow())
+						{
+							// the first click just brings a window to the front
+							SelectWindow(eventWin);
+						}
+						else if (s != NULL)
+						{
+							SetPort(eventWin);
+							GetMouse(&local_mouse_position);
+							mouse_click(&s->con, local_mouse_position, true);
+							mouse_session = s;
+						}
 						break;
 				}
 				break;
+			}
+
 			case mouseUp:
 				// only tell the console to lift the mouse if we clicked through it
-				if (con.mouse_state)
+				if (mouse_session != NULL && session_for_window(mouse_session->con.win) == mouse_session
+					&& mouse_session->con.mouse_state)
 				{
+					SetPort(mouse_session->con.win);
 					GetMouse(&local_mouse_position);
-					mouse_click(local_mouse_position, false);
+					mouse_click(&mouse_session->con, local_mouse_position, false);
 				}
+				mouse_session = NULL;
 				break;
 		}
 
@@ -1325,7 +1422,7 @@ int intro_dialog(void)
 	}
 }
 
-int safety_checks(void)
+int safety_checks(struct session* s)
 {
 	OSStatus err = noErr;
 
@@ -1337,7 +1434,7 @@ int safety_checks(void)
 	if (err != noErr || (thread_manager_gestalt & (1 << gestaltThreadMgrPresent)) == 0)
 	{
 		StopAlert(ALRT_TM, nil);
-		printf_i("Thread Manager not available!\r\n");
+		printf_i(s, "Thread Manager not available!\r\n");
 		return 0;
 	}
 
@@ -1353,7 +1450,7 @@ int safety_checks(void)
 
 	if (err != noErr)
 	{
-		printf_i("Failed to check for Open Transport!\r\n");
+		printf_i(s, "Failed to check for Open Transport!\r\n");
 		return 0;
 	}
 
@@ -1361,26 +1458,26 @@ int safety_checks(void)
 
 	if (err != noErr)
 	{
-		printf_i("Failed to check for Open Transport!\r\n");
+		printf_i(s, "Failed to check for Open Transport!\r\n");
 		return 0;
 	}
 
 	if (open_transport_any_version == 0 && open_transport_new_version == 0)
 	{
-		printf_i("Open Transport required but not found!\r\n");
+		printf_i(s, "Open Transport required but not found!\r\n");
 		StopAlert(ALRT_OT, nil);
 		return 0;
 	}
 
 	if (open_transport_any_version != 0 && open_transport_new_version == 0)
 	{
-		printf_i("Early version of Open Transport detected!");
-		printf_i("  Attempting to continue anyway.\r\n");
+		printf_i(s, "Early version of Open Transport detected!");
+		printf_i(s, "  Attempting to continue anyway.\r\n");
 	}
 
 	/*NumVersion* ot_version = (NumVersion*) &open_transport_new_version;
 
-	printf_i("Detected Open Transport version: %d.%d.%d\r\n",
+	printf_i(s, "Detected Open Transport version: %d.%d.%d\r\n",
 		(int)ot_version->majorRev,
 		(int)((ot_version->minorAndBugRev & 0xF0) >> 4),
 		(int)(ot_version->minorAndBugRev & 0x0F));*/
@@ -1399,7 +1496,7 @@ int safety_checks(void)
 		if (err != noErr || cpu_type == 0)
 		{
 			cpu_slow = 1;
-			printf_i("Failed to detect CPU type, continuing anyway.\r\n");
+			printf_i(s, "Failed to detect CPU type, continuing anyway.\r\n");
 		}
 		else
 		{
@@ -1429,6 +1526,50 @@ int safety_checks(void)
 	return 1;
 }
 
+
+// enable the File and Edit menu items for the front window's session
+void update_menus(void)
+{
+	struct session* s = front_session();
+	MenuHandle file_menu = GetMenuHandle(MENU_FILE);
+	MenuHandle edit_menu = GetMenuHandle(MENU_EDIT);
+
+	int running = read_thread_running(s);
+
+	if (s != NULL && !running) EnableItem(file_menu, 1);
+	else DisableItem(file_menu, 1);
+
+	if (running) EnableItem(file_menu, 2);
+	else DisableItem(file_menu, 2);
+
+	// paste only while logged in
+	if (s != NULL && s->state == OPEN) EnableItem(edit_menu, 5);
+	else DisableItem(edit_menu, 5);
+
+	hosts_menu_update(running);
+}
+
+// copy the host, login and key settings from prefs (where the Connect and
+// password dialogs and the Hosts menu put them) into the session
+static int copy_connection_settings(struct session* s)
+{
+	memcpy(s->hostname, prefs.hostname, sizeof(s->hostname));
+	memcpy(s->username, prefs.username, sizeof(s->username));
+	memcpy(s->password, prefs.password, sizeof(s->password));
+	memcpy(s->port, prefs.port, sizeof(s->port));
+	s->auth_type = prefs.auth_type;
+
+	// the password only needs to be kept by the session using it
+	memset(prefs.password, 0, sizeof(prefs.password));
+
+	free(s->pubkey_path);
+	free(s->privkey_path);
+	s->pubkey_path = strdup(prefs.pubkey_path != NULL ? prefs.pubkey_path : "");
+	s->privkey_path = strdup(prefs.privkey_path != NULL ? prefs.privkey_path : "");
+
+	return s->pubkey_path != NULL && s->privkey_path != NULL;
+}
+
 // the password, or key files and passphrase, for the host in prefs
 static int ask_for_credentials(void)
 {
@@ -1438,22 +1579,22 @@ static int ask_for_credentials(void)
 
 // ask_host: show the Connect dialog; otherwise connect to the host already in
 // prefs (a saved host), asking only for the password
-static int start_connection(int ask_host)
+static int start_connection(struct session* s, int ask_host)
 {
 	OSStatus err = noErr;
 	int ok = 1;
 
 	// already connecting or connected
-	if (read_thread_running()) return 1;
+	if (read_thread_running(s)) return 1;
 
-	if (!safety_checks()) return 0;
+	if (!safety_checks(s)) return 0;
 
 	// reset the console if we have any crap from earlier
-	if (read_thread_state == DONE) reset_console();
+	if (s->state == DONE) reset_console(&s->con);
 
-	BeginUpdate(con.win);
-	draw_screen(&(con.win->portRect));
-	EndUpdate(con.win);
+	BeginUpdate(s->con.win);
+	draw_screen(&s->con, &(s->con.win->portRect));
+	EndUpdate(s->con.win);
 
 	if (ask_host)
 	{
@@ -1463,13 +1604,19 @@ static int start_connection(int ask_host)
 	{
 		char label[300];
 		format_current_host_label(label, sizeof(label));
-		printf_i("Connecting to %s\r\n", label);
+		printf_i(s, "Connecting to %s\r\n", label);
 
 		save_prefs(); // so the Connect dialog shows this host next time
 		ok = ask_for_credentials();
 	}
 
-	if (!ok) printf_i("Cancelled, not connecting.\r\n");
+	if (!ok) printf_i(s, "Cancelled, not connecting.\r\n");
+
+	if (ok && !copy_connection_settings(s))
+	{
+		printf_i(s, "Not enough memory to connect.\r\n");
+		ok = 0;
+	}
 
 	// Open Transport is started on the first connection, and stays open
 	// until quitting (every connection shares it)
@@ -1477,7 +1624,7 @@ static int start_connection(int ask_host)
 	{
 		if (InitOpenTransport() != noErr)
 		{
-			printf_i("Failed to initialize Open Transport.\r\n");
+			printf_i(s, "Failed to initialize Open Transport.\r\n");
 			ok = 0;
 		}
 		else
@@ -1488,118 +1635,160 @@ static int start_connection(int ask_host)
 
 	if (ok)
 	{
-		ssh_con.recv_buffer = OTAllocMem(SSHEVEN_BUFFER_SIZE);
-		ssh_con.send_buffer = OTAllocMem(SSHEVEN_BUFFER_SIZE);
+		s->ssh.recv_buffer = OTAllocMem(SSHEVEN_BUFFER_SIZE);
 
-		if (ssh_con.recv_buffer == NULL || ssh_con.send_buffer == NULL)
+		if (s->ssh.recv_buffer == NULL)
 		{
-			printf_i("Failed to allocate network data buffers.\r\n");
+			printf_i(s, "Failed to allocate network data buffers.\r\n");
 			ok = 0;
 		}
 	}
 
 	// create the network read/print thread
-	read_thread_command = WAIT;
-	read_thread_id = kNoThreadID;
+	s->command = WAIT;
+	s->thread = kNoThreadID;
 
 	if (ok)
 	{
-		err = NewThread(kCooperativeThread, read_thread, NULL, 100000, kCreateIfNeeded, NULL, &read_thread_id);
+		err = NewThread(kCooperativeThread, read_thread, s, 100000, kCreateIfNeeded, NULL, &s->thread);
 
-		if (err != noErr || read_thread_id == kNoThreadID)
+		if (err != noErr || s->thread == kNoThreadID)
 		{
-			printf_i("Failed to create network read thread.\r\n");
-			read_thread_id = kNoThreadID;
+			printf_i(s, "Failed to create network read thread.\r\n");
+			s->thread = kNoThreadID;
 			ok = 0;
 		}
 		else
 		{
 			// the thread doesn't run until we yield
-			read_thread_state = CONNECTING;
+			s->state = CONNECTING;
 		}
 	}
 
 	// if we got the thread, tell it to begin operation
-	if (ok) read_thread_command = READ;
+	if (ok) s->command = READ;
 
-	// allow disconnecting if we're ok
-	if (ok)
-	{
-		void* menu = GetMenuHandle(MENU_FILE);
-		DisableItem(menu, 1);
-		EnableItem(menu, 2);
-		hosts_menu_update(1);
-	}
+	update_menus();
 
 	return ok;
 }
 
-int connect(void)
+int connect(struct session* s)
 {
-	return start_connection(1);
+	return start_connection(s, 1);
 }
 
-int connect_to_saved_host(void)
+int connect_to_saved_host(struct session* s)
 {
-	return start_connection(0);
+	return start_connection(s, 0);
 }
 
-void disconnect(void)
+void disconnect(struct session* s)
 {
 	// the read thread calls this as it finishes, and the main thread calls it
 	// to stop the read thread
 	ThreadID current = kNoThreadID;
-	int on_read_thread = read_thread_id != kNoThreadID
+	int on_read_thread = s->thread != kNoThreadID
 		&& GetCurrentThread(&current) == noErr
-		&& current == read_thread_id;
+		&& current == s->thread;
 
 	// tell the read thread to finish
-	read_thread_command = EXIT;
+	s->command = EXIT;
 
-	if (!on_read_thread && read_thread_running())
+	if (!on_read_thread && read_thread_running(s))
 	{
 		// while connecting, the read thread may be waiting in a synchronous
 		// Open Transport call (looking up or connecting to the host), which
 		// won't notice EXIT: cancel it
-		if (read_thread_state == CONNECTING && ssh_con.endpoint != kOTInvalidEndpointRef)
+		if (s->state == CONNECTING && s->ssh.endpoint != kOTInvalidEndpointRef)
 		{
-			OTCancelSynchronousCalls(ssh_con.endpoint, kOTCanceledErr);
+			OTCancelSynchronousCalls(s->ssh.endpoint, kOTCanceledErr);
 		}
 
 		// let it run until it has closed the connection and returned (it
 		// calls disconnect() itself on the way out); freeing anything before
 		// then would pull memory out from under it
-		while (read_thread_running())
+		while (read_thread_running(s))
 		{
-			BeginUpdate(con.win);
-			draw_screen(&(con.win->portRect));
-			EndUpdate(con.win);
+			draw_all_sessions();
 			YieldToAnyThread();
 		}
 	}
 
-	if (ssh_con.recv_buffer != NULL)
+	if (s->ssh.recv_buffer != NULL)
 	{
-		OTFreeMem(ssh_con.recv_buffer);
-		ssh_con.recv_buffer = NULL;
-	}
-	if (ssh_con.send_buffer != NULL)
-	{
-		OTFreeMem(ssh_con.send_buffer);
-		ssh_con.send_buffer = NULL;
+		OTFreeMem(s->ssh.recv_buffer);
+		s->ssh.recv_buffer = NULL;
 	}
 
 	// the read thread closes the endpoint; if one is somehow left over,
 	// CloseOpenTransport closes it when quitting
-	ssh_con.endpoint = kOTInvalidEndpointRef;
+	s->ssh.endpoint = kOTInvalidEndpointRef;
 
-	// allow connecting if we're disconnected
-	void* menu = GetMenuHandle(MENU_FILE);
-	EnableItem(menu, 1);
-	DisableItem(menu, 2);
+	// the password isn't needed any more
+	memset(s->password, 0, sizeof(s->password));
 
-	hosts_menu_update(0);
-	update_window_title(0);
+	update_menus();
+	update_window_title(s);
+}
+
+// a new terminal window, with its own session; NULL if there isn't enough memory
+struct session* new_session(void)
+{
+	// a window's terminal and connection take several hundred KB (screen
+	// buffers, network thread stack, encryption); libvterm doesn't check its
+	// allocations, so make sure there's room first
+	if (MaxBlock() < 512L * 1024 || FreeMem() < 768L * 1024) return NULL;
+
+	struct session* s = calloc(1, sizeof(struct session));
+	if (s == NULL) return NULL;
+
+	s->thread = kNoThreadID;
+	s->state = UNINITIALIZED;
+	s->command = WAIT;
+	s->ssh.endpoint = kOTInvalidEndpointRef;
+
+	// each new window a little below and to the right of the last
+	int count = 0;
+	for (struct session* t = sessions; t != NULL; t = t->next) count++;
+	short offset = (short)((count % 8) * 20);
+
+	if (!console_open(s, (short)(qd.screenBits.bounds.left + 20 + offset), (short)(qd.screenBits.bounds.top + 60 + offset)))
+	{
+		free(s);
+		return NULL;
+	}
+
+	s->next = sessions;
+	sessions = s;
+
+	update_menus();
+	return s;
+}
+
+// close a session's window, disconnecting first
+void close_session(struct session* s)
+{
+	disconnect(s);
+
+	// take it out of the list
+	for (struct session** p = &sessions; *p != NULL; p = &(*p)->next)
+	{
+		if (*p == s)
+		{
+			*p = s->next;
+			break;
+		}
+	}
+
+	console_close(&s->con);
+
+	memset(s->password, 0, sizeof(s->password));
+	free(s->pubkey_path);
+	free(s->privkey_path);
+	free(s);
+
+	update_menus();
 }
 
 int main(int argc, char** argv)
@@ -1654,7 +1843,14 @@ int main(int argc, char** argv)
 
 	generate_key_mapping();
 
-	console_setup();
+	console_startup();
+
+	struct session* first = new_session();
+	if (first == NULL)
+	{
+		SysBeep(10); // not enough memory for even one window
+		return 1;
+	}
 
 	char* logo = "   _____ _____ _    _\r\n"
 		"  / ____/ ____| |  | |\r\n"
@@ -1663,31 +1859,27 @@ int main(int argc, char** argv)
 		"  ____) |___) | |  | |  __/\\ V /  __/ | | |\r\n"
 		" |_____/_____/|_|  |_|\\___| \\_/ \\___|_| |_|\r\n";
 
-	printf_i(logo);
-	printf_i("by cy384, version " SSHEVEN_VERSION ", running in ");
+	printf_i(first, logo);
+	printf_i(first, "by cy384, version " SSHEVEN_VERSION ", running in ");
 
 	#if defined(__ppc__)
-	printf_i("PPC mode.\r\n");
+	printf_i(first, "PPC mode.\r\n");
 	#else
-	printf_i("68k mode.\r\n");
+	printf_i(first, "68k mode.\r\n");
 	#endif
 
 	// don't connect right away, so the window can be set up first
-	printf_i("\r\nChoose Connect... from the File menu (Command-K) to connect.\r\n");
+	printf_i(first, "\r\nChoose Connect... from the File menu (Command-K) to connect.\r\n");
 
-	menu = GetMenuHandle(MENU_FILE);
-	EnableItem(menu, 1);
-
-	BeginUpdate(con.win);
-	draw_screen(&(con.win->portRect));
-	EndUpdate(con.win);
+	update_menus();
+	draw_all_sessions();
 
 	event_loop();
 
-	// stops the read thread and waits for it to return (quitting while it's
-	// still alive would leave it running on memory that's been freed); safe
-	// to call when it's already been done
-	disconnect();
+	// close every window: each disconnects first, stopping its network
+	// thread and waiting for it to return (quitting while one is still
+	// alive would leave it running on memory that's been freed)
+	while (sessions != NULL) close_session(sessions);
 
 	// then shut down what every connection shared
 	network_shutdown();
@@ -1696,8 +1888,6 @@ int main(int argc, char** argv)
 		open_transport_initialized = 0;
 		CloseOpenTransport(); // also closes any endpoints still open
 	}
-
-	if (con.vterm != NULL) vterm_free(con.vterm);
 
 	if (prefs.pubkey_path != NULL && prefs.pubkey_path[0] != '\0') free(prefs.pubkey_path);
 	if (prefs.privkey_path != NULL && prefs.privkey_path[0] != '\0') free(prefs.privkey_path);
