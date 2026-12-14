@@ -315,9 +315,10 @@ static short isqrt(short n)
 	return r;
 }
 
-// draw an icon from ssheven-glyphs.h in the current foreground color, centered
-// in area and as large as fits (scaled up by whole steps, or squeezed down)
-void draw_glyph_icon(int icon, const Rect* area)
+// draw an icon from ssheven-glyphs.h in the current foreground color, as large
+// as fits in area (scaled up by whole steps, or squeezed down); centered, or at
+// the left like a Nerd Font icon that overflows into the space after it
+void draw_glyph_icon(int icon, const Rect* area, int align_left)
 {
 	short w = (short)(area->right - area->left);
 	short h = (short)(area->bottom - area->top);
@@ -331,7 +332,7 @@ void draw_glyph_icon(int icon, const Rect* area)
 	if (icon_h > h) icon_h = h;
 
 	Rect dst;
-	dst.left = (short)(area->left + (w - icon_w) / 2);
+	dst.left = (short)(align_left ? area->left : area->left + (w - icon_w) / 2);
 	dst.top = (short)(area->top + (h - icon_h) / 2);
 	dst.right = (short)(dst.left + icon_w);
 	dst.bottom = (short)(dst.top + icon_h);
@@ -348,14 +349,30 @@ void draw_glyph_icon(int icon, const Rect* area)
 	CopyBits(&bm, &((GrafPtr)con.win)->portBits, &src, &dst, srcOr, NULL);
 }
 
-// the area an icon in this cell can use: two cells for a double width
-// character, or if the next cell is blank (prompts usually put a space after
-// an icon), otherwise just its own cell
-static Rect glyph_icon_area(int col, int row, int wide, int next_is_blank)
+// draw the icon for a cell: a double width character (emoji) gets both its
+// cells; a narrow icon spreads from its cell into the next one if that is blank
+// (prompts usually put a space after an icon), otherwise it gets just its cell
+static void draw_cell_icon(int icon, int col, int row, int wide, int next_is_blank)
 {
 	Rect area = cell_rect(col, row, con.win->portRect);
-	if (col + 1 < con.size_x && (wide || next_is_blank)) area.right += con.cell_width;
-	return area;
+	int spread = !wide && next_is_blank && col + 1 < con.size_x;
+
+	if ((wide || spread) && col + 1 < con.size_x) area.right += con.cell_width;
+
+	draw_glyph_icon(icon, &area, spread);
+}
+
+// the color to draw an icon in: its own color (for emoji), unless that would
+// vanish into the background, otherwise the text color
+static draw_color icon_color(uint32_t own_color, draw_color text_fg, draw_color bg)
+{
+	if (own_color == GLYPH_TEXT_COLOR) return text_fg;
+
+	uint32_t rgb = GLYPH_RGB_VALUE(own_color);
+	draw_color c = has_color_qd ? (draw_color)rgb
+		: qd_draw_color(idx2qd[rgb_to_ansi8((uint8_t)(rgb >> 16), (uint8_t)(rgb >> 8), (uint8_t)rgb)]);
+
+	return (c == bg) ? text_fg : c;
 }
 
 // draw a powerline separator in the current foreground color, filling the cell
@@ -693,6 +710,7 @@ void draw_screen_color(Rect* r)
 	char row_text[con.size_x];
 	uint32_t row_shape[con.size_x];
 	signed char row_icon[con.size_x];
+	uint32_t row_icon_color[con.size_x];
 	char row_wide[con.size_x];
 	draw_color row_shape_color[con.size_x];
 	draw_color row_bg[con.size_x];
@@ -717,7 +735,9 @@ void draw_screen_color(Rect* r)
 
 			uint32_t glyph = vtsc.chars[0];
 			row_shape[pos.col] = 0;
-			row_icon[pos.col] = (signed char)((glyph > 127) ? glyph_icon_for(glyph) : -1);
+			const struct glyph_icon_mapping* icon = (glyph > 127) ? glyph_icon_lookup(glyph) : NULL;
+			row_icon[pos.col] = (signed char)(icon ? icon->icon : -1);
+			row_icon_color[pos.col] = icon ? icon->color : GLYPH_TEXT_COLOR;
 			row_wide[pos.col] = (char)(vtsc.width > 1);
 
 			if (is_powerline_shape(glyph))
@@ -813,9 +833,8 @@ void draw_screen_color(Rect* r)
 					&& row_shape[col + 1] == 0 && row_icon[col + 1] < 0
 					&& row_bg[col + 1] == row_bg[col];
 
-				Rect area = glyph_icon_area(col, pos.row, row_wide[col], next_is_blank);
-				apply_fg(row_shape_color[col]);
-				draw_glyph_icon(row_icon[col], &area);
+				apply_fg(icon_color(row_icon_color[col], row_shape_color[col], row_bg[col]));
+				draw_cell_icon(row_icon[col], col, pos.row, row_wide[col], next_is_blank);
 			}
 		}
 
@@ -910,7 +929,8 @@ void draw_screen_fast(Rect* r)
 			vterm_screen_get_cell(con.vts, pos, &here);
 
 			uint32_t glyph = here.chars[0];
-			row_icon[pos.col] = (signed char)((glyph > 127) ? glyph_icon_for(glyph) : -1);
+			const struct glyph_icon_mapping* icon = (glyph > 127) ? glyph_icon_lookup(glyph) : NULL;
+			row_icon[pos.col] = (signed char)(icon ? icon->icon : -1);
 			row_wide[pos.col] = (char)(here.width > 1);
 
 			// icons are drawn after the row's text, so leave their cells blank
@@ -932,8 +952,7 @@ void draw_screen_fast(Rect* r)
 				int next_is_blank = col + 1 < con.size_x && row_text[col + 1] == ' '
 					&& row_icon[col + 1] < 0 && row_invert[col + 1] == row_invert[col];
 
-				Rect area = glyph_icon_area(col, pos.row, row_wide[col], next_is_blank);
-				draw_glyph_icon(row_icon[col], &area);
+				draw_cell_icon(row_icon[col], col, pos.row, row_wide[col], next_is_blank);
 			}
 		}
 
