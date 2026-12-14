@@ -1471,7 +1471,9 @@ static int start_connection(int ask_host)
 
 	if (!ok) printf_i("Cancelled, not connecting.\r\n");
 
-	if (ok)
+	// Open Transport is started on the first connection, and stays open
+	// until quitting (every connection shares it)
+	if (ok && !open_transport_initialized)
 	{
 		if (InitOpenTransport() != noErr)
 		{
@@ -1588,14 +1590,8 @@ void disconnect(void)
 	}
 
 	// the read thread closes the endpoint; if one is somehow left over,
-	// CloseOpenTransport closes it
+	// CloseOpenTransport closes it when quitting
 	ssh_con.endpoint = kOTInvalidEndpointRef;
-
-	if (open_transport_initialized)
-	{
-		open_transport_initialized = 0;
-		CloseOpenTransport();
-	}
 
 	// allow connecting if we're disconnected
 	void* menu = GetMenuHandle(MENU_FILE);
@@ -1689,9 +1685,17 @@ int main(int argc, char** argv)
 	event_loop();
 
 	// stops the read thread and waits for it to return (quitting while it's
-	// still alive would leave it running on memory that's been freed), and
-	// closes Open Transport; safe to call when it's already been done
+	// still alive would leave it running on memory that's been freed); safe
+	// to call when it's already been done
 	disconnect();
+
+	// then shut down what every connection shared
+	network_shutdown();
+	if (open_transport_initialized)
+	{
+		open_transport_initialized = 0;
+		CloseOpenTransport(); // also closes any endpoints still open
+	}
 
 	if (con.vterm != NULL) vterm_free(con.vterm);
 

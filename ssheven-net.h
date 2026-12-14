@@ -14,6 +14,10 @@ void ssh_write(char* buf, size_t len);
 void ssh_write_all(char* buf, size_t len);
 void* read_thread(void* arg);
 
+// release what every connection shares; call when quitting, after the last
+// connection has closed
+void network_shutdown(void);
+
 // set by the main thread when the window is resized; the read thread sends the
 // new size to the server, since only it may use the ssh session
 extern volatile int pty_resize_pending;

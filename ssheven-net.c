@@ -36,6 +36,19 @@ static size_t send_queue_len = 0;
 // to be called again with the same ones
 static size_t send_in_progress = 0;
 
+// whether libssh2_init has been done
+static int libssh2_initialized = 0;
+
+// when quitting, after every connection has closed
+void network_shutdown(void)
+{
+	if (libssh2_initialized)
+	{
+		libssh2_initialized = 0;
+		libssh2_exit();
+	}
+}
+
 static int is_network_thread(void)
 {
 	ThreadID current = kNoThreadID;
@@ -207,8 +220,6 @@ void end_connection(void)
 		libssh2_session_free(ssh_con.session);
 		ssh_con.session = NULL;
 	}
-
-	libssh2_exit();
 
 	if (ssh_con.endpoint != kOTInvalidEndpointRef)
 	{
@@ -774,9 +785,14 @@ int init_connection(char* hostname)
 	OT_CHECK(OTConnect(ssh_con.endpoint, &sndCall, nil));
 	printf_i("done.\r\n"); YieldToAnyThread();
 
-	// init libssh2
-	SSH_CHECK(libssh2_init(0));
-	YieldToAnyThread();
+	// libssh2 (and its crypto library) is set up once, on the first
+	// connection, and shared by every connection after
+	if (!libssh2_initialized)
+	{
+		SSH_CHECK(libssh2_init(0));
+		libssh2_initialized = 1;
+		YieldToAnyThread();
+	}
 
 	ssh_con.session = libssh2_session_init();
 	if (ssh_con.session == 0)
