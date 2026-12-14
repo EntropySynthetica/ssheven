@@ -18,6 +18,26 @@
 
 #include <vterm.h>
 
+// Dialogs make themselves the current port, and disposing one leaves the
+// current port pointing at freed memory, so everything that draws in or
+// invalidates the console window sets it as the port first.
+void set_console_port(void)
+{
+	if (con.win != NULL) SetPort(con.win);
+}
+
+// InvalRect on the console window, whatever the current port is
+static void inval_console_rect(const Rect* r)
+{
+	if (con.win == NULL) return;
+
+	GrafPtr old_port;
+	GetPort(&old_port);
+	SetPort(con.win);
+	InvalRect(r);
+	SetPort(old_port);
+}
+
 #define MAX(x, y) (((x) > (y)) ? (x) : (y))
 #define MIN(x, y) (((x) < (y)) ? (x) : (y))
 
@@ -85,7 +105,7 @@ void toggle_cursor(void)
 {
 	con.cursor_state = !con.cursor_state;
 	Rect cursor = cell_rect(con.cursor_x, con.cursor_y, con.win->portRect);
-	InvalRect(&cursor);
+	inval_console_rect(&cursor);
 }
 
 void check_cursor(void)
@@ -438,7 +458,7 @@ void damage_selection(void)
 	Rect bottomright = cell_rect(con.size_x, MAX(con.select_start_y, con.select_end_y), (con.win->portRect));
 
 	UnionRect(&topleft, &bottomright, &topleft);
-	InvalRect(&topleft);
+	inval_console_rect(&topleft);
 }
 
 void update_selection_end(void)
@@ -984,6 +1004,10 @@ void draw_screen_fast(Rect* r)
 
 void draw_screen(Rect* r)
 {
+	GrafPtr old_port;
+	GetPort(&old_port);
+	SetPort(con.win);
+
 	if (prefs.display_mode == FASTEST)
 	{
 		draw_screen_fast(r);
@@ -992,6 +1016,8 @@ void draw_screen(Rect* r)
 	{
 		draw_screen_color(r);
 	}
+
+	SetPort(old_port);
 }
 
 void ruler(Rect* r)
@@ -1090,7 +1116,7 @@ int movecursor(VTermPos pos, VTermPos oldpos, int visible, void *user)
 	if (con.cursor_state == 1)
 	{
 		Rect inval = cell_rect(con.cursor_x, con.cursor_y, (con.win->portRect));
-		InvalRect(&inval);
+		inval_console_rect(&inval);
 	}
 
 	con.cursor_x = pos.col;
@@ -1105,7 +1131,7 @@ int damage(VTermRect rect, void *user)
 	Rect bottomright = cell_rect(rect.end_col, rect.end_row, (con.win->portRect));
 
 	UnionRect(&topleft, &bottomright, &topleft);
-	InvalRect(&topleft);
+	inval_console_rect(&topleft);
 
 	return 1;
 }
@@ -1159,6 +1185,11 @@ void font_size_change()
 {
 	clear_selection();
 
+	// called from the preferences dialog, so measure and draw in the console
+	GrafPtr old_port;
+	GetPort(&old_port);
+	SetPort(con.win);
+
 	// don't clobber font settings
 	short save_font = qd.thePort->txFont;
 	short save_font_size = qd.thePort->txSize;
@@ -1191,9 +1222,11 @@ void font_size_change()
 
 	SizeWindow(con.win, (short)(con.cell_width * con.size_x + 4), (short)(con.cell_height * con.size_y + 4), true);
 	EraseRect(&(con.win->portRect));
-	InvalRect(&(con.win->portRect));
+	inval_console_rect(&(con.win->portRect));
 
 	restore_colors(&save_font_colors);
+
+	SetPort(old_port);
 }
 
 void reset_console(void)
@@ -1335,6 +1368,6 @@ void update_console_colors(void)
 
 	vterm_state_set_default_colors(vtermstate, &fg, &bg);
 
-	InvalRect(&(con.win->portRect));
+	inval_console_rect(&(con.win->portRect));
 }
 

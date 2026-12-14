@@ -375,6 +375,7 @@ void display_about_box(void)
 
 	FlushEvents(everyEvent, 0);
 	DisposeWindow(about);
+	set_console_port();
 }
 
 void ssh_paste(void)
@@ -469,9 +470,6 @@ short menu_item_to_font_size(int menu_item)
 
 void preferences_window(void)
 {
-	// modal dialog setup
-	TEInit();
-	InitDialogs(NULL);
 	DialogPtr dlg = GetNewDialog(DLOG_PREFERENCES, 0, (WindowPtr)-1);
 	InitCursor();
 
@@ -555,6 +553,7 @@ void preferences_window(void)
 
 	// clean it up
 	DisposeDialog(dlg);
+	set_console_port();
 	FlushEvents(everyEvent, 0);
 }
 
@@ -603,9 +602,22 @@ int process_menu_select(long result)
 	return exit;
 }
 
+// whether there's enough memory to resize the terminal to cols x rows: libvterm
+// allocates new main and alternate screen buffers, copying from the old ones,
+// and doesn't check whether its allocations worked
+static int enough_memory_for_size(int cols, int rows)
+{
+	// a screen cell is about 36 bytes, round up for line info and padding
+	long buffer_bytes = (long)cols * (long)rows * 40;
+	long reserve = 64 * 1024; // for the network buffers, dialogs and so on
+
+	return MaxBlock() > buffer_bytes + reserve && FreeMem() > 2 * buffer_bytes + reserve;
+}
+
 void resize_con_window(WindowPtr eventWin, EventRecord event)
 {
 	clear_selection();
+	set_console_port();
 
 	// TODO: put this somewhere else
 	// limits on window size
@@ -629,15 +641,27 @@ void resize_con_window(WindowPtr eventWin, EventRecord event)
 		short next_height = height - ((height - 4) % con.cell_height);
 		short next_width = width - ((width - 4) % con.cell_width);
 
+		short next_size_x = (next_width - 4)/con.cell_width;
+		short next_size_y = (next_height - 2)/con.cell_height;
+
+		if (!enough_memory_for_size(next_size_x, next_size_y))
+		{
+			SysBeep(10); // not enough memory, keep the current size
+			return;
+		}
+
 		SizeWindow(eventWin, next_width, next_height, true);
 		EraseRect(&(con.win->portRect));
 		InvalRect(&(con.win->portRect));
 
-		con.size_x = (next_width - 4)/con.cell_width;
-		con.size_y = (next_height - 2)/con.cell_height;
+		con.size_x = next_size_x;
+		con.size_y = next_size_y;
 
 		vterm_set_size(con.vterm, con.size_y, con.size_x);
-		libssh2_channel_request_pty_size(ssh_con.channel, con.size_x, con.size_y);
+
+		// the read thread tells the server, if we're connected: the main
+		// thread mustn't call into libssh2 while it might be mid-read
+		pty_resize_pending = 1;
 	}
 }
 
@@ -677,27 +701,31 @@ int handle_keypress(EventRecord* event)
 		// get the unmodified version of the keypress
 		uint8_t unmodified_key = keycode_to_ascii[(event->message & keyCodeMask)>>8];
 
+		// send keys from a local byte: the network buffers only exist while
+		// connected (ssh_write ignores keys when we aren't)
+		char key;
+
 		// if we have a control code for this key
 		if (event->modifiers & controlKey && ascii_to_control_code[unmodified_key] != 255)
 		{
-			ssh_con.send_buffer[0] = ascii_to_control_code[unmodified_key];
-			ssh_write(ssh_con.send_buffer, 1);
+			key = (char)ascii_to_control_code[unmodified_key];
+			ssh_write(&key, 1);
 		}
 		else
 		{
 			// if we have alt and the character would be printable ascii, use it
 			if (event->modifiers & optionKey && c >= 32 && c <= 126)
 			{
-				ssh_con.send_buffer[0] = c;
-				ssh_write(ssh_con.send_buffer, 1);
+				key = (char)c;
+				ssh_write(&key, 1);
 			}
 			else
 			{
 				// otherwise manually send an escape if we have alt held
 				if (event->modifiers & optionKey)
 				{
-					ssh_con.send_buffer[0] = '\e';
-					ssh_write(ssh_con.send_buffer, 1);
+					key = '\e';
+					ssh_write(&key, 1);
 				}
 
 				if (key_to_vterm[c] != VTERM_KEY_NONE)
@@ -707,8 +735,8 @@ int handle_keypress(EventRecord* event)
 				}
 				else
 				{
-					ssh_con.send_buffer[0] = event->modifiers & optionKey ? unmodified_key : c;
-					ssh_write(ssh_con.send_buffer, 1);
+					key = (char)(event->modifiers & optionKey ? unmodified_key : c);
+					ssh_write(&key, 1);
 				}
 			}
 		}
@@ -750,7 +778,9 @@ void event_loop(void)
 			case updateEvt:
 				eventWin = (WindowPtr)event.message;
 				BeginUpdate(eventWin);
-				draw_screen(&(eventWin->portRect));
+				// only the console is ours to draw; for anything else, just
+				// clear the update so it doesn't keep coming back
+				if (eventWin == con.win) draw_screen(&(eventWin->portRect));
 				EndUpdate(eventWin);
 				break;
 
@@ -909,6 +939,7 @@ int password_dialog(short dialog_resource)
 	prefs.auth_type = USE_PASSWORD;
 
 	DisposeDialog(dlog);
+	set_console_port();
 
 	return ret;
 }
@@ -1064,9 +1095,6 @@ int key_dialog(void)
 
 int intro_dialog(void)
 {
-	// modal dialog setup
-	TEInit();
-	InitDialogs(NULL);
 	DialogPtr dlg = GetNewDialog(DLOG_CONNECT, 0, (WindowPtr)-1);
 	InitCursor();
 
@@ -1166,6 +1194,7 @@ int intro_dialog(void)
 
 	// clean it up
 	DisposeDialog(dlg);
+	set_console_port();
 	FlushEvents(everyEvent, 0);
 
 	// if we hit cancel, 0
@@ -1418,15 +1447,19 @@ int main(int argc, char** argv)
 	MoreMasters();
 	MoreMasters();
 
-	// set default preferences, then load from preferences file if possible
-	init_prefs();
-	load_prefs();
-
-	// general gui setup
+	// general gui setup, all of it before anything else uses the toolbox
+	// (preferences check the screen, and alerts need the Dialog Manager)
 	InitGraf(&qd.thePort);
 	InitFonts();
 	InitWindows();
 	InitMenus();
+	TEInit();
+	InitDialogs(NULL);
+	InitCursor();
+
+	// set default preferences, then load from preferences file if possible
+	init_prefs();
+	load_prefs();
 
 	void* menu = GetNewMBar(MBAR_SSHEVEN);
 	SetMenuBar(menu);
@@ -1469,13 +1502,15 @@ int main(int argc, char** argv)
 	printf_i("68k mode.\r\n");
 	#endif
 
+	// don't connect right away, so the window can be set up first
+	printf_i("\r\nChoose Connect... from the File menu (Command-K) to connect.\r\n");
+
+	menu = GetMenuHandle(MENU_FILE);
+	EnableItem(menu, 1);
+
 	BeginUpdate(con.win);
 	draw_screen(&(con.win->portRect));
 	EndUpdate(con.win);
-
-	int ok = connect();
-
-	if (!ok) disconnect();
 
 	event_loop();
 

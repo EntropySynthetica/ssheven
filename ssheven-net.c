@@ -16,6 +16,10 @@
 
 #include <mbedtls/base64.h>
 
+// set by the main thread when the window is resized; the read thread sends the
+// new size, so that only one thread is ever inside libssh2 at a time
+volatile int pty_resize_pending = 0;
+
 void ssh_write(char* buf, size_t len)
 {
 	if (read_thread_state == OPEN && read_thread_command != EXIT)
@@ -213,6 +217,9 @@ int ssh_setup_terminal(void)
 {
 	int rc = 0;
 
+	// the pty request below has the current size
+	pty_resize_pending = 0;
+
 	SSH_CHECK(libssh2_channel_request_pty_ex(ssh_con.channel, prefs.terminal_string, (strlen(prefs.terminal_string)), NULL, 0, con.size_x, con.size_y, 0, 0));
 	SSH_CHECK(libssh2_channel_shell(ssh_con.channel));
 
@@ -373,6 +380,7 @@ int known_hosts(void)
 		}
 
 		DisposeDialog(dlg);
+		set_console_port();
 		FlushEvents(everyEvent, 0);
 
 		printf_i("Saving host and key... ");
@@ -656,6 +664,12 @@ void* read_thread(void* arg)
 	// read until failure, command to EXIT, or remote EOF
 	while (read_thread_command == READ && read_thread_state == OPEN && libssh2_channel_eof(ssh_con.channel) == 0)
 	{
+		if (pty_resize_pending)
+		{
+			pty_resize_pending = 0;
+			libssh2_channel_request_pty_size(ssh_con.channel, con.size_x, con.size_y);
+		}
+
 		if (check_network_events()) ssh_read();
 		YieldToAnyThread();
 	}

@@ -102,7 +102,18 @@ extern struct preferences prefs;
 extern char key_to_vterm[256];
 
 enum THREAD_COMMAND { WAIT, READ, EXIT };
-enum THREAD_STATE { UNINITIALIZED, OPEN, CLEANUP, DONE };
+// UNINITIALIZED: no connection yet; CONNECTING: the read thread is setting up
+// the connection; OPEN: logged in; CLEANUP: closing; DONE: closed
+enum THREAD_STATE { UNINITIALIZED, CONNECTING, OPEN, CLEANUP, DONE };
+
+// the length of a pascal string; the length byte is unsigned, but our pascal
+// strings are char arrays, so reading it directly gives a negative number for
+// lengths over 127
+#define PSTRLEN(s) ((size_t)(unsigned char)(s)[0])
+
+// make the console window the current port again (dialogs change it, and
+// disposing them leaves it pointing at freed memory)
+void set_console_port(void);
 
 extern enum THREAD_COMMAND read_thread_command;
 extern enum THREAD_STATE read_thread_state;
