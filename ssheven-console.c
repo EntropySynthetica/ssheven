@@ -116,6 +116,120 @@ uint8_t qd2idx(int qdc)
 // convert vterm's ANSI color indexes into Quickdraw colors
 int idx2qd[16] = { blackColor, redColor, greenColor, yellowColor, blueColor, magentaColor, cyanColor, whiteColor, blackColor, redColor, greenColor, yellowColor, blueColor, magentaColor, cyanColor, whiteColor };
 
+// the eight Quickdraw colors are the corners of the RGB cube, so the nearest
+// one to any RGB value is each channel rounded to fully on or off
+static inline uint8_t rgb_to_ansi8(uint8_t r, uint8_t g, uint8_t b)
+{
+	return (uint8_t)((r >= 128 ? 1 : 0) | (g >= 128 ? 2 : 0) | (b >= 128 ? 4 : 0));
+}
+
+// convert any vterm color (16 color, 256 color, or 24 bit) into a Quickdraw color
+int vterm_color_to_qd(const VTermColor* c)
+{
+	// color cube levels used by xterm's 256 color palette
+	static const uint8_t cube[6] = { 0, 95, 135, 175, 215, 255 };
+
+	if (VTERM_COLOR_IS_RGB(c))
+	{
+		return idx2qd[rgb_to_ansi8(c->rgb.red, c->rgb.green, c->rgb.blue)];
+	}
+
+	uint8_t idx = c->indexed.idx;
+
+	if (idx < 16) return idx2qd[idx];
+
+	if (idx < 232)
+	{
+		idx -= 16;
+		return idx2qd[rgb_to_ansi8(cube[idx / 36], cube[(idx / 6) % 6], cube[idx % 6])];
+	}
+
+	// grayscale ramp
+	return ((8 + 10 * (idx - 232)) >= 128) ? whiteColor : blackColor;
+}
+
+// pick black or white, whichever shows up on the given Quickdraw color
+static inline int contrasting_qd(int qdc)
+{
+	switch (qdc)
+	{
+		case whiteColor:
+		case yellowColor:
+		case greenColor:
+		case cyanColor:
+			return blackColor;
+		default:
+			return whiteColor;
+	}
+}
+
+// the Mac Roman character to draw for a cell
+static inline char cell_to_char(const VTermScreenCell* cell)
+{
+	uint32_t glyph = cell->chars[0];
+
+	// erased cell, or the right half of a double width character
+	if (glyph == 0 || glyph == (uint32_t)-1) return ' ';
+
+	if (glyph <= 127) return (char)glyph;
+
+	if (glyph <= 0xFFFF) return map_unicode(glyph);
+
+	return MAC_ROMAN_LOZENGE;
+}
+
+// solid powerline separators, which we draw as shapes in color mode
+static inline int is_powerline_shape(uint32_t glyph)
+{
+	return glyph == 0xE0B0 || glyph == 0xE0B2 || glyph == 0xE0B4 || glyph == 0xE0B6;
+}
+
+static short isqrt(short n)
+{
+	short r = 0;
+	while ((r + 1) * (r + 1) <= n) r++;
+	return r;
+}
+
+// draw a powerline separator in the current foreground color, filling the cell
+// one scanline at a time so nothing spills into neighboring cells
+void draw_powerline_shape(uint32_t glyph, const Rect* cell)
+{
+	short w = (short)(cell->right - cell->left);
+	short h = (short)(cell->bottom - cell->top);
+	int round = (glyph == 0xE0B4 || glyph == 0xE0B6);
+	int points_right = (glyph == 0xE0B0 || glyph == 0xE0B4);
+
+	for (short y = 0; y < h; y++)
+	{
+		// distance from the vertical center, in half pixels
+		short d = (short)(2 * y - (h - 1));
+		if (d < 0) d = (short)-d;
+
+		// width of the shape on this scanline, rounded up so the widest
+		// part meets the edge of the cell
+		short len;
+		if (round)
+			len = (short)((w * isqrt((short)(h * h - d * d)) + h - 1) / h);
+		else
+			len = (short)((w * (h - d) + h - 1) / h);
+
+		if (len <= 0) continue;
+
+		short v = (short)(cell->top + y);
+		if (points_right)
+		{
+			MoveTo(cell->left, v);
+			LineTo((short)(cell->left + len - 1), v);
+		}
+		else
+		{
+			MoveTo((short)(cell->right - len), v);
+			LineTo((short)(cell->right - 1), v);
+		}
+	}
+}
+
 void point_to_cell(Point p, int* x, int* y)
 {
 	*x = p.h / con.cell_width;
@@ -407,59 +521,63 @@ void draw_screen_color(Rect* r)
 	}
 
 	VTermScreenCell vtsc = {0};
-	VTermScreenCell run_start = {0};
 	VTermPos pos = {.row = 0, .col = 0};
 
 	char row_text[con.size_x];
+	uint32_t row_shape[con.size_x];
+	int row_shape_color[con.size_x];
 	Rect run_rect;
 	short vertical_offset = (short)(r->top + con.cell_height - font_offset + 2);
 	short run_start_col, run_length;
 	short run_face, next_face;
-	int run_inverted;
 	int run_fg, run_bg;
+	int next_fg, next_bg;
 	int ok = 0;
 
 	for (pos.row = 0; pos.row < con.size_y; pos.row++)
 	{
-		pos.col = 0;
-		ok = vterm_screen_get_cell(con.vts, pos, &run_start);
 		run_length = 0;
 		run_start_col = 0;
-
 		run_rect = cell_rect(0, pos.row, con.win->portRect);
-
-		run_inverted = run_start.attrs.reverse ^ (i < select_end && i >= select_start);
-
-		run_fg = run_start.fg.indexed.idx;
-		run_bg = run_start.bg.indexed.idx;
-
+		run_fg = run_bg = -1;
 		run_face = normal;
-		if (run_start.attrs.bold) run_face |= (condense|bold);
-		if (run_start.attrs.italic) run_face |= (condense|italic);
-		if (run_start.attrs.underline) run_face |= underline;
 
 		for (pos.col = 0; pos.col < con.size_x; pos.col++)
 		{
 			ok = vterm_screen_get_cell(con.vts, pos, &vtsc);
 
 			uint32_t glyph = vtsc.chars[0];
+			row_shape[pos.col] = 0;
 
-			if (glyph == 0) glyph = ' ';
-
-			// normalize some unicode
-			if (glyph > 127)
+			if (is_powerline_shape(glyph))
 			{
-				if (glyph <= 0xFFFF)
-				{
-					glyph = (uint32_t)map_unicode(glyph);
-				}
-				else
-				{
-					glyph = (uint32_t)MAC_ROMAN_LOZENGE;
-				}
+				// drawn after the row's text, so leave the cell blank
+				row_shape[pos.col] = glyph;
+				row_text[pos.col] = ' ';
+			}
+			else
+			{
+				row_text[pos.col] = cell_to_char(&vtsc);
 			}
 
-			row_text[pos.col] = (char)(glyph & 0xFF);
+			next_fg = vterm_color_to_qd(&vtsc.fg);
+			next_bg = vterm_color_to_qd(&vtsc.bg);
+
+			if (vtsc.attrs.reverse ^ (i < select_end && i >= select_start))
+			{
+				int tmp = next_fg;
+				next_fg = next_bg;
+				next_bg = tmp;
+			}
+
+			// two different colors can round to the same Quickdraw color,
+			// which would make the text invisible
+			if (next_fg == next_bg && row_text[pos.col] != ' ')
+			{
+				next_fg = contrasting_qd(next_bg);
+			}
+
+			row_shape_color[pos.col] = next_fg;
 
 			next_face = normal;
 			if (vtsc.attrs.bold) next_face |= (condense|bold);
@@ -467,64 +585,51 @@ void draw_screen_color(Rect* r)
 			if (vtsc.attrs.underline) next_face |= underline;
 
 			// if we cannot add this cell to the run
-			if (vtsc.fg.indexed.idx != run_fg || vtsc.bg.indexed.idx != run_bg || next_face != run_face || (vtsc.attrs.reverse ^ (i < select_end && i >= select_start)) != run_inverted)
+			if (run_length > 0 && (next_fg != run_fg || next_bg != run_bg || next_face != run_face))
 			{
 				// draw what we've got so far
-				if (run_inverted)
-				{
-					BackColor(idx2qd[run_fg]);
-					ForeColor(idx2qd[run_bg]);
-				}
-				else
-				{
-					BackColor(idx2qd[run_bg]);
-					ForeColor(idx2qd[run_fg]);
-				}
-
+				BackColor(run_bg);
+				ForeColor(run_fg);
 				EraseRect(&run_rect);
 				MoveTo(run_rect.left, vertical_offset);
 				TextFace(run_face);
 				DrawText(row_text, run_start_col, run_length);
 
-				// then reset everything to start a new run
-				run_inverted = vtsc.attrs.reverse ^ (i < select_end && i >= select_start);
-				run_fg = vtsc.fg.indexed.idx;
-				run_bg = vtsc.bg.indexed.idx;
-				run_face = next_face;
+				// then start a new run at this cell
 				run_start_col = (short)pos.col;
 				run_rect = cell_rect(pos.col, pos.row, con.win->portRect);
-				run_length = 1;
+				run_length = 0;
 			}
-			else
-			{
-				run_length++;
-			}
-
-			// if we're at the last cell in the row, draw the run
-			if (pos.col == con.size_x - 1)
-			{
-				if (run_inverted)
-				{
-					BackColor(idx2qd[run_fg]);
-					ForeColor(idx2qd[run_bg]);
-				}
-				else
-				{
-					BackColor(idx2qd[run_bg]);
-					ForeColor(idx2qd[run_fg]);
-				}
-
-				EraseRect(&run_rect);
-				MoveTo(run_rect.left, vertical_offset);
-				TextFace(run_face);
-				DrawText(row_text, run_start_col, run_length);
-			}
-			else
+			else if (run_length > 0)
 			{
 				run_rect.right += con.cell_width;
 			}
 
+			run_fg = next_fg;
+			run_bg = next_bg;
+			run_face = next_face;
+			run_length++;
+
 			i++;
+		}
+
+		// draw the last run in the row
+		BackColor(run_bg);
+		ForeColor(run_fg);
+		EraseRect(&run_rect);
+		MoveTo(run_rect.left, vertical_offset);
+		TextFace(run_face);
+		DrawText(row_text, run_start_col, run_length);
+
+		// then any powerline separators on top
+		for (int col = 0; col < con.size_x; col++)
+		{
+			if (row_shape[col])
+			{
+				Rect cell = cell_rect(col, pos.row, con.win->portRect);
+				ForeColor(row_shape_color[col]);
+				draw_powerline_shape(row_shape[col], &cell);
+			}
 		}
 
 		vertical_offset += con.cell_height;
@@ -616,24 +721,7 @@ void draw_screen_fast(Rect* r)
 		{
 			int ret = vterm_screen_get_cell(con.vts, pos, &here);
 
-			uint32_t glyph = here.chars[0];
-
-			if (glyph == 0) glyph = ' ';
-
-			// normalize some unicode
-			if (glyph > 127)
-			{
-				if (glyph <= 0xFFFF)
-				{
-					glyph = (uint32_t)map_unicode(glyph);
-				}
-				else
-				{
-					glyph = (uint32_t)MAC_ROMAN_LOZENGE;
-				}
-			}
-
-			row_text[pos.col] = (char)(glyph & 0xFF);
+			row_text[pos.col] = cell_to_char(&here);
 
 			bool invert = here.attrs.reverse ^ (i < select_end && i >= select_start);
 			row_invert[pos.col] = invert;
