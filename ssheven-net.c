@@ -255,7 +255,7 @@ char* known_hosts_full_path(int* found)
 	// make an FSSpec for the new file we want to make
 	if (ok)
 	{
-		e = FSMakeFSSpec(foundVRefNum, foundDirID, "\pknown_hosts", &known_hosts_file);
+		e = FSMakeFSSpec(foundVRefNum, foundDirID, (ConstStr255Param)"\pknown_hosts", &known_hosts_file);
 
 		// if the file exists, we found it else make an empty one
 		if (e == noErr) *found = 1;

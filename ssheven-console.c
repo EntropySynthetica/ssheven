@@ -331,7 +331,7 @@ void select_word(void)
 	{
 		prev(&pos.col, &pos.row);
 
-		int ok = vterm_screen_get_cell(con.vts, pos, &vtsc);
+		vterm_screen_get_cell(con.vts, pos, &vtsc);
 
 		// TODO FIXME not really unicode safe
 		c = (char)vtsc.chars[0];
@@ -353,7 +353,7 @@ void select_word(void)
 	{
 		next(&pos.col, &pos.row);
 
-		int ok = vterm_screen_get_cell(con.vts, pos, &vtsc);
+		vterm_screen_get_cell(con.vts, pos, &vtsc);
 
 		// TODO FIXME not really unicode safe
 		c = (char)vtsc.chars[0];
@@ -447,7 +447,7 @@ size_t get_selection(char** selection)
 	{
 		next(&pos.col, &pos.row);
 
-		int ok = vterm_screen_get_cell(con.vts, pos, &vtsc);
+		vterm_screen_get_cell(con.vts, pos, &vtsc);
 
 		// TODO FIXME not really unicode safe
 		output[i] = (char)vtsc.chars[0];
@@ -532,7 +532,6 @@ void draw_screen_color(Rect* r)
 	short run_face, next_face;
 	int run_fg, run_bg;
 	int next_fg, next_bg;
-	int ok = 0;
 
 	for (pos.row = 0; pos.row < con.size_y; pos.row++)
 	{
@@ -544,7 +543,7 @@ void draw_screen_color(Rect* r)
 
 		for (pos.col = 0; pos.col < con.size_x; pos.col++)
 		{
-			ok = vterm_screen_get_cell(con.vts, pos, &vtsc);
+			vterm_screen_get_cell(con.vts, pos, &vtsc);
 
 			uint32_t glyph = vtsc.chars[0];
 			row_shape[pos.col] = 0;
@@ -719,7 +718,7 @@ void draw_screen_fast(Rect* r)
 
 		for (pos.col = 0; pos.col < con.size_x; pos.col++)
 		{
-			int ret = vterm_screen_get_cell(con.vts, pos, &here);
+			vterm_screen_get_cell(con.vts, pos, &here);
 
 			row_text[pos.col] = cell_to_char(&here);
 
@@ -1048,7 +1047,7 @@ void console_setup(void)
 	initial_window_bounds.bottom = (short)(initial_window_bounds.top + con.cell_height * con.size_y + 4);
 	initial_window_bounds.right = (short)(initial_window_bounds.left + con.cell_width * con.size_x + 4);
 
-	ConstStr255Param title = "\pssheven " SSHEVEN_VERSION;
+	ConstStr255Param title = (ConstStr255Param)"\pssheven " SSHEVEN_VERSION;
 
 	WindowPtr win = NewWindow(NULL, &initial_window_bounds, title, true, documentProc, (WindowPtr)-1, true, 0);
 

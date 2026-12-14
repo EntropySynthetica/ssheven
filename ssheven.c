@@ -92,6 +92,19 @@ void set_terminal_string(void)
 	}
 }
 
+// append the characters of a pascal string to a C string buffer at position i,
+// returning the new position; the length byte is unsigned, so up to 255 chars
+static long int append_pstring(char* buffer, long int i, size_t buffer_size, const char* pstring)
+{
+	size_t len = (unsigned char)pstring[0];
+	if ((size_t)i + len >= buffer_size) len = buffer_size - (size_t)i - 1;
+
+	memcpy(buffer + i, pstring + 1, len);
+	buffer[i + (long int)len] = '\0';
+
+	return i + (long int)len;
+}
+
 int save_prefs(void)
 {
 	int ok = 1;
@@ -142,13 +155,13 @@ int save_prefs(void)
 				(int)prefs.display_mode,
 				(int)prefs.fg_color, (int)prefs.bg_color, (int)prefs.font_size);
 
-		snprintf(output_buffer+i, prefs.hostname[0]+1, "%s", prefs.hostname+1); i += prefs.hostname[0];
+		i = append_pstring(output_buffer, i, write_length, prefs.hostname);
 		i += snprintf(output_buffer+i, write_length-i, "\n");
 
-		snprintf(output_buffer+i, prefs.username[0]+1, "%s", prefs.username+1); i += prefs.username[0];
+		i = append_pstring(output_buffer, i, write_length, prefs.username);
 		i += snprintf(output_buffer+i, write_length-i, "\n");
 
-		snprintf(output_buffer+i, prefs.port[0]+1, "%s", prefs.port+1); i += prefs.port[0];
+		i = append_pstring(output_buffer, i, write_length, prefs.port);
 		i += snprintf(output_buffer+i, write_length-i, "\n");
 
 		if (prefs.privkey_path && prefs.privkey_path[0] != '\0')
@@ -228,7 +241,7 @@ void load_prefs(void)
 
 	// make an FSSpec for the preferences file location and check if it exists
 	// TODO: if I just put PREFERENCES_FILENAME it doesn't work, wtf
-	e = FSMakeFSSpec(foundVRefNum, foundDirID, "\pssheven Preferences", &pref_file);
+	e = FSMakeFSSpec(foundVRefNum, foundDirID, (ConstStr255Param)"\pssheven Preferences", &pref_file);
 
 	if (e == fnfErr) // file not found, nothing to load
 	{
@@ -1073,9 +1086,9 @@ int intro_dialog(void)
 
 	// copy the text out of the boxes
 	memset(&(prefs.hostname), 0, 514); // zero it all to make sure we have a C null terminator
-	GetDialogItemText((Handle)address_text_box, prefs.hostname);
+	GetDialogItemText((Handle)address_text_box, (unsigned char*)prefs.hostname);
 
-	GetDialogItemText((Handle)port_text_box, prefs.hostname+prefs.hostname[0]+1);
+	GetDialogItemText((Handle)port_text_box, (unsigned char*)prefs.hostname+prefs.hostname[0]+1);
 	prefs.hostname[prefs.hostname[0]+1] = ':';
 
 	// save the port the user typed (now after the ':' in prefs.hostname) into
@@ -1093,7 +1106,7 @@ int intro_dialog(void)
 	memcpy(prefs.port+1, port_start, port_len);
 	prefs.port[0] = (char)port_len;
 
-	GetDialogItemText((Handle)username_text_box, prefs.username);
+	GetDialogItemText((Handle)username_text_box, (unsigned char*)prefs.username);
 	prefs.username[prefs.username[0] + 1] = '\0';
 
 	int use_password = GetControlValue(password_radio);
