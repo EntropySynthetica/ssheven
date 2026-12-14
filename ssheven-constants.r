@@ -95,6 +95,10 @@
 #define DLOG_NEW_HOST 141
 #define DITL_NEW_HOST 141
 
+/* alert asking before closing a connected window */
+#define ALRT_CLOSE 142
+#define DITL_CLOSE 142
+
 /* controls for preferences dialog */
 #define CNTL_PREF_FG_COLOR  128
 #define CNTL_PREF_BG_COLOR  129

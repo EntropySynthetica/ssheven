@@ -267,6 +267,33 @@ resource 'ALRT' (ALRT_PW_FAIL, purgeable) {
 	alertPositionMainScreen
 };
 
+resource 'DITL' (DITL_CLOSE) {
+	{
+		{ 70, 260, 90, 340 },
+		Button { enabled, "Close" };
+
+		{ 70, 170, 90, 250 },
+		Button { enabled, "Cancel" };
+
+		{ 10, 70, 60, 340 },
+		StaticText { enabled, "Disconnect from ^0 and close this window?" };
+	}
+};
+
+resource 'ALRT' (ALRT_CLOSE, purgeable) {
+	{ 50, 100, 50+100, 100+350 },
+	DITL_CLOSE,
+
+	/* OK means draw default border on first button */
+	{
+		OK, visible, silent,
+		OK, visible, silent,
+		OK, visible, silent,
+		OK, visible, silent
+	},
+	alertPositionMainScreen
+};
+
 resource 'DITL' (DITL_PUBKEY) {
 	{
 		{ 50, 260, 70, 340 },

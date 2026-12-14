@@ -195,6 +195,16 @@ static void pstring_to_c(const char* p, char* out, size_t out_size)
 	out[len] = '\0';
 }
 
+// "user@host" (with ":port" if it isn't 22) for a session's connection
+static void session_host_label(struct session* s, char* out, size_t out_size)
+{
+	char host[256], port[256], user[256];
+	pstring_to_c(s->hostname, host, sizeof(host));
+	pstring_to_c(s->port, port, sizeof(port));
+	pstring_to_c(s->username, user, sizeof(user));
+	format_host_label(out, out_size, host, port, user);
+}
+
 void update_window_title(struct session* s)
 {
 	char title[256];
@@ -202,11 +212,7 @@ void update_window_title(struct session* s)
 	// connected, or was (a cancelled or failed connection doesn't count)
 	if (s->state == OPEN || (s->state == DONE && s->hostname[0] != 0))
 	{
-		char host[256], port[256], user[256];
-		pstring_to_c(s->hostname, host, sizeof(host));
-		pstring_to_c(s->port, port, sizeof(port));
-		pstring_to_c(s->username, user, sizeof(user));
-		format_host_label(title, sizeof(title), host, port, user);
+		session_host_label(s, title, sizeof(title));
 
 		// keep the host in the title after the connection ends, so the
 		// window can still be told apart from the others
@@ -815,11 +821,68 @@ static void connect_front(int ask_host)
 	else if (!ok) disconnect(s);
 }
 
-// File > Close Window, or the close box: disconnects first
+// for the close alert: Return and Enter choose Close, Escape and Command-period
+// choose Cancel, flashing the button like a click
+static pascal Boolean close_alert_filter(DialogPtr dlog, EventRecord* event, short* item_hit)
+{
+	if (event->what != keyDown && event->what != autoKey) return false;
+
+	char c = (char)(event->message & charCodeMask);
+	short item = 0;
+
+	if (c == kReturnCharCode || c == kEnterCharCode) item = 1;
+	else if (c == kEscapeCharCode || (c == '.' && (event->modifiers & cmdKey))) item = 2;
+	else return false;
+
+	DialogItemType type;
+	Handle h;
+	Rect box;
+	unsigned long ticks;
+
+	GetDialogItem(dlog, item, &type, &h, &box);
+	HiliteControl((ControlHandle)h, kControlButtonPart);
+	Delay(8, &ticks);
+	HiliteControl((ControlHandle)h, 0);
+
+	*item_hit = item;
+	return true;
+}
+
+// File > Close Window, or the close box: asks first if the window is
+// connecting or connected, then disconnects and closes it
 static void close_window(WindowPtr w)
 {
 	struct session* s = session_for_window(w);
-	if (s != NULL) close_session(s);
+	if (s == NULL) return;
+
+	if (read_thread_running(s))
+	{
+		char label[256];
+		Str255 plabel;
+
+		session_host_label(s, label, sizeof(label));
+		size_t len = strlen(label);
+		if (len > 255) len = 255;
+		plabel[0] = (unsigned char)len;
+		memcpy(plabel + 1, label, len);
+
+		ParamText(plabel, (ConstStr255Param)"\p", (ConstStr255Param)"\p", (ConstStr255Param)"\p");
+		static ModalFilterUPP filter = NULL;
+		if (filter == NULL) filter = NewModalFilterUPP(close_alert_filter);
+
+		short item = CautionAlert(ALRT_CLOSE, filter);
+		set_console_port();
+
+		// 1 is Close, 2 is Cancel
+		if (item != 1) return;
+
+		// the connection may have ended while the alert was up; closing is
+		// still what was asked for
+		s = session_for_window(w);
+		if (s == NULL) return;
+	}
+
+	close_session(s);
 }
 
 // File > Disconnect: also cancels a connection that's still being made
