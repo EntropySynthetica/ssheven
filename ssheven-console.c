@@ -1146,7 +1146,9 @@ int settermprop(VTermProp prop, VTermValue *val, void *user)
 	switch (prop)
 	{
 		case VTERM_PROP_TITLE: // string
-			set_window_title(con.win, val->string.str, val->string.len);
+			// the window shows which host we're connected to instead (see
+			// update_window_title); a prompt's title, like oh-my-posh's
+			// "bash in erica", doesn't say which machine it is
 			return 1;
 		case VTERM_PROP_CURSORVISIBLE: // bool
 			con.cursor_visible = val->boolean;

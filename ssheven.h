@@ -115,6 +115,9 @@ enum THREAD_STATE { UNINITIALIZED, CONNECTING, OPEN, CLEANUP, DONE };
 // disposing them leaves it pointing at freed memory)
 void set_console_port(void);
 
+// show who we're connected to in the window title, or the app's name
+void update_window_title(int connected);
+
 extern enum THREAD_COMMAND read_thread_command;
 extern enum THREAD_STATE read_thread_state;
 
@@ -126,4 +129,5 @@ OSErr FSpPathFromLocation(FSSpec* spec, int* length, Handle* fullPath);
 pascal void ButtonFrameProc(DialogRef dlg, DialogItemIndex itemNo);
 
 int connect(void);
+int connect_to_saved_host(void);
 void disconnect(void);

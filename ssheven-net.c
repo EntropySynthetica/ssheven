@@ -770,6 +770,8 @@ void* read_thread(void* arg)
 	// if we connected, allow pasting
 	EnableItem(edit_menu, 5);
 
+	update_window_title(1);
+
 	// read until failure, command to EXIT, or remote EOF
 	while (read_thread_command == READ && read_thread_state == OPEN && libssh2_channel_eof(ssh_con.channel) == 0)
 	{

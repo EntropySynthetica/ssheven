@@ -438,7 +438,7 @@ resource 'BNDL' (128, purgeable) {
 
 resource 'MBAR' (MBAR_SSHEVEN, preload)
 {
-	{ MENU_APPLE, MENU_FILE, MENU_EDIT };
+	{ MENU_APPLE, MENU_FILE, MENU_EDIT, MENU_HOSTS };
 };
 
 resource 'MENU' (MENU_APPLE) {
@@ -479,6 +479,27 @@ resource 'MENU' (MENU_EDIT) {
 		"Select All", noIcon, "A", noMark, plain;
 		"-", noIcon, noKey, noMark, plain;
 		"Show Clipboard", noIcon, noKey, noMark, plain;
+	}
+};
+
+resource 'MENU' (MENU_HOSTS) {
+	MENU_HOSTS, textMenuProc;
+	allEnabled, enabled;
+	"Hosts";
+	{
+		/* the saved hosts are added after these */
+		"Save Current Host", noIcon, noKey, noMark, plain;
+		"Remove Host", noIcon, noKey, noMark, plain;
+		"-", noIcon, noKey, noMark, plain;
+	}
+};
+
+/* the Remove Host submenu, filled in with the saved hosts */
+resource 'MENU' (MENU_HOSTS_REMOVE) {
+	MENU_HOSTS_REMOVE, textMenuProc;
+	allEnabled, enabled;
+	"Remove Host";
+	{
 	}
 };
 

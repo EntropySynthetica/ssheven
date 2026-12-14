@@ -9,6 +9,7 @@
 #include "ssheven-console.h"
 #include "ssheven-net.h"
 #include "ssheven-debug.h"
+#include "ssheven-hosts.h"
 
 #include <Threads.h>
 #include <MacMemory.h>
@@ -80,6 +81,22 @@ void set_window_title(WindowPtr w, const char* c_name, size_t length)
 	pascal_name[0] = length < 254 ? length : 254;
 
 	SetWTitle(w, pascal_name);
+}
+
+void update_window_title(int connected)
+{
+	char title[256];
+
+	if (connected)
+	{
+		format_current_host_label(title, sizeof(title));
+	}
+	else
+	{
+		snprintf(title, sizeof(title), "ssheven %s", SSHEVEN_VERSION);
+	}
+
+	set_window_title(con.win, title, strlen(title));
 }
 
 void set_terminal_string(void)
@@ -655,6 +672,15 @@ int process_menu_select(long result)
 			if (item == 5) ssh_paste();
 			break;
 
+		case MENU_HOSTS:
+		case MENU_HOSTS_REMOVE:
+			// choosing a saved host puts it in prefs
+			if (hosts_menu_select(menu, item) && !read_thread_running())
+			{
+				if (connect_to_saved_host() == 0) disconnect();
+			}
+			break;
+
 		default:
 			break;
 	}
@@ -744,6 +770,14 @@ int handle_keypress(EventRecord* event)
 			case 'd':
 				// also cancels a connection that's still being made
 				if (read_thread_running()) disconnect();
+				break;
+			case '1': case '2': case '3': case '4': case '5':
+			case '6': case '7': case '8': case '9':
+				// saved hosts in the Hosts menu
+				if (!read_thread_running() && hosts_shortcut((char)c))
+				{
+					if (connect_to_saved_host() == 0) disconnect();
+				}
 				break;
 			case 'q':
 				return 1;
@@ -1395,7 +1429,16 @@ int safety_checks(void)
 	return 1;
 }
 
-int connect(void)
+// the password, or key files and passphrase, for the host in prefs
+static int ask_for_credentials(void)
+{
+	if (prefs.auth_type == USE_PASSWORD) return password_dialog(DLOG_PASSWORD);
+	return key_dialog();
+}
+
+// ask_host: show the Connect dialog; otherwise connect to the host already in
+// prefs (a saved host), asking only for the password
+static int start_connection(int ask_host)
 {
 	OSStatus err = noErr;
 	int ok = 1;
@@ -1412,7 +1455,19 @@ int connect(void)
 	draw_screen(&(con.win->portRect));
 	EndUpdate(con.win);
 
-	ok = intro_dialog();
+	if (ask_host)
+	{
+		ok = intro_dialog();
+	}
+	else
+	{
+		char label[300];
+		format_current_host_label(label, sizeof(label));
+		printf_i("Connecting to %s\r\n", label);
+
+		save_prefs(); // so the Connect dialog shows this host next time
+		ok = ask_for_credentials();
+	}
 
 	if (!ok) printf_i("Cancelled, not connecting.\r\n");
 
@@ -1471,9 +1526,20 @@ int connect(void)
 		void* menu = GetMenuHandle(MENU_FILE);
 		DisableItem(menu, 1);
 		EnableItem(menu, 2);
+		hosts_menu_update(1);
 	}
 
 	return ok;
+}
+
+int connect(void)
+{
+	return start_connection(1);
+}
+
+int connect_to_saved_host(void)
+{
+	return start_connection(0);
 }
 
 void disconnect(void)
@@ -1535,6 +1601,9 @@ void disconnect(void)
 	void* menu = GetMenuHandle(MENU_FILE);
 	EnableItem(menu, 1);
 	DisableItem(menu, 2);
+
+	hosts_menu_update(0);
+	update_window_title(0);
 }
 
 int main(int argc, char** argv)
@@ -1582,6 +1651,8 @@ int main(int argc, char** argv)
 	menu = GetMenuHandle(MENU_FILE);
 	DisableItem(menu, 1);
 	DisableItem(menu, 2);
+
+	hosts_setup();
 
 	DrawMenuBar();
 

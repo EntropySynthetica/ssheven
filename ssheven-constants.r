@@ -109,5 +109,7 @@
 #define MENU_COLOR     131
 #define MENU_TERM_TYPE 132
 #define MENU_FONT_SIZE 133
+#define MENU_HOSTS     134
+#define MENU_HOSTS_REMOVE 135
 
 #endif
