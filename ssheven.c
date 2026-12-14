@@ -1072,9 +1072,20 @@ int intro_dialog(void)
 	GetDialogItemText((Handle)port_text_box, prefs.hostname+prefs.hostname[0]+1);
 	prefs.hostname[prefs.hostname[0]+1] = ':';
 
+	// save the port the user typed (now after the ':' in prefs.hostname) into
+	// prefs.port as a pascal string, keeping a C null terminator after it
 	char* port_start = prefs.hostname + prefs.hostname[0] + 2;
-	strncpy(port_start, prefs.port+1, 254);
-	prefs.port[0] = (char)strlen(port_start);
+	size_t port_len = strlen(port_start);
+	if (port_len == 0)
+	{
+		// no port given (e.g. missing from the preferences file), use the default
+		strcpy(port_start, "22");
+		port_len = 2;
+	}
+	if (port_len > 255) port_len = 255;
+	memset(&(prefs.port), 0, 257);
+	memcpy(prefs.port+1, port_start, port_len);
+	prefs.port[0] = (char)port_len;
 
 	GetDialogItemText((Handle)username_text_box, prefs.username);
 	prefs.username[prefs.username[0] + 1] = '\0';
