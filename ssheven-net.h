@@ -7,7 +7,11 @@
 
 #pragma once
 
+// queue bytes for the network thread to send (typing, the terminal's replies)
 void ssh_write(char* buf, size_t len);
+
+// queue a paste, waiting for room as needed; main thread only
+void ssh_write_all(char* buf, size_t len);
 void* read_thread(void* arg);
 
 // set by the main thread when the window is resized; the read thread sends the

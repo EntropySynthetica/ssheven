@@ -16,38 +16,142 @@
 
 #include <mbedtls/base64.h>
 
-// set by the main thread when the window is resized; the read thread sends the
-// new size, so that only one thread is ever inside libssh2 at a time
+// Only the network thread uses the ssh session: libssh2 isn't safe to call
+// from two threads, and the network thread can be paused partway through a
+// libssh2 call whenever it yields. Other threads hand it what to send.
+
+// set by the main thread when the window is resized; the network thread
+// sends the new size
 volatile int pty_resize_pending = 0;
 
-void ssh_write(char* buf, size_t len)
-{
-	// libssh2 writes at most one packet's worth at a time, so a big paste
-	// takes several calls
-	while (len > 0 && read_thread_state == OPEN && read_thread_command != EXIT)
-	{
-		ssize_t r = libssh2_channel_write(ssh_con.channel, buf, len);
+// the network (read) thread, while it's running
+static ThreadID network_thread = kNoThreadID;
 
-		if (r < 1)
+// bytes waiting to be sent: typing, pastes and the terminal's replies
+#define SEND_QUEUE_SIZE (16 * 1024)
+static char send_queue[SEND_QUEUE_SIZE];
+static size_t send_queue_len = 0;
+
+// when libssh2 couldn't finish a write, how many bytes it was given: it has
+// to be called again with the same ones
+static size_t send_in_progress = 0;
+
+static int is_network_thread(void)
+{
+	ThreadID current = kNoThreadID;
+	return network_thread != kNoThreadID
+		&& GetCurrentThread(&current) == noErr
+		&& current == network_thread;
+}
+
+static int connection_open(void)
+{
+	return read_thread_state == OPEN && read_thread_command == READ;
+}
+
+static void clear_send_queue(void)
+{
+	send_queue_len = 0;
+	send_in_progress = 0;
+}
+
+// send what's queued, as far as the connection will take it right now;
+// network thread only
+static void flush_send_queue(void)
+{
+	while (send_queue_len > 0 && connection_open())
+	{
+		size_t n = send_in_progress ? send_in_progress : send_queue_len;
+		ssize_t r = libssh2_channel_write(ssh_con.channel, send_queue, n);
+
+		if (r == LIBSSH2_ERROR_EAGAIN)
 		{
-			printf_i("Failed to write to channel, closing connection.\r\n");
-			read_thread_command = EXIT;
+			// try again later, with the same bytes
+			send_in_progress = n;
 			return;
 		}
 
-		buf += r;
-		len -= (size_t)r;
+		send_in_progress = 0;
+
+		if (r < 0)
+		{
+			printf_i("Failed to write to channel, closing connection.\r\n");
+			read_thread_command = EXIT;
+			clear_send_queue();
+			return;
+		}
+
+		if (r == 0) return;
+
+		send_queue_len -= (size_t)r;
+		memmove(send_queue, send_queue + r, send_queue_len);
 	}
 }
 
-// read from the channel and print to console
-void ssh_read(void)
+// queue bytes for the network thread to send; does nothing when not connected.
+// Typing and the terminal's replies are tiny, so if the queue is full (only
+// in the middle of a huge paste) the rest is dropped rather than waiting:
+// these can be called from inside the terminal, and waiting would let the
+// network thread change the terminal underneath.
+void ssh_write(char* buf, size_t len)
+{
+	if (!connection_open()) return;
+
+	size_t room = SEND_QUEUE_SIZE - send_queue_len;
+	if (len > room && is_network_thread())
+	{
+		flush_send_queue();
+		room = SEND_QUEUE_SIZE - send_queue_len;
+	}
+
+	size_t n = len < room ? len : room;
+	memcpy(send_queue + send_queue_len, buf, n);
+	send_queue_len += n;
+}
+
+// queue all of a paste, waiting for the network thread to send some whenever
+// the queue fills up; main thread only, outside the terminal
+void ssh_write_all(char* buf, size_t len)
+{
+	// the network thread can't wait for itself
+	if (is_network_thread())
+	{
+		ssh_write(buf, len);
+		return;
+	}
+
+	while (len > 0 && connection_open())
+	{
+		size_t room = SEND_QUEUE_SIZE - send_queue_len;
+
+		if (room == 0)
+		{
+			// keep the window up to date while waiting
+			BeginUpdate(con.win);
+			draw_screen(&(con.win->portRect));
+			EndUpdate(con.win);
+			YieldToAnyThread();
+			continue;
+		}
+
+		size_t n = len < room ? len : room;
+		memcpy(send_queue + send_queue_len, buf, n);
+		send_queue_len += n;
+		buf += n;
+		len -= n;
+	}
+}
+
+// read from the channel and print to console; returns whether there was
+// anything to read
+int ssh_read(void)
 {
 	// must be signed: errors are negative, and as a size_t they would look
 	// like a huge read and send random memory to the terminal
 	ssize_t rc = libssh2_channel_read(ssh_con.channel, ssh_con.recv_buffer, SSHEVEN_BUFFER_SIZE);
 
-	if (rc == 0) return;
+	// nothing to read right now
+	if (rc == 0 || rc == LIBSSH2_ERROR_EAGAIN) return 0;
 
 	if (rc < 0)
 	{
@@ -57,7 +161,7 @@ void ssh_read(void)
 			printf_i("channel read error: %s\r\n", libssh2_error_string((int)rc));
 			read_thread_command = EXIT;
 		}
-		return;
+		return 0;
 	}
 
 	size_t remaining = (size_t)rc;
@@ -70,6 +174,8 @@ void ssh_read(void)
 		data += written;
 		remaining -= written;
 	}
+
+	return 1;
 }
 
 void end_connection(void)
@@ -79,6 +185,12 @@ void end_connection(void)
 	// from here on, network reads that would wait for more data fail instead,
 	// so closing can't get stuck waiting on the server
 	read_thread_command = EXIT;
+	clear_send_queue();
+	pty_resize_pending = 0;
+
+	// close in blocking mode, so each step finishes (reads that would wait
+	// fail straight away now, so this can't hang)
+	if (ssh_con.session != NULL) libssh2_session_set_blocking(ssh_con.session, 1);
 
 	if (ssh_con.channel != NULL)
 	{
@@ -241,6 +353,7 @@ int ssh_setup_terminal(void)
 
 	// the pty request below has the current size
 	pty_resize_pending = 0;
+	clear_send_queue();
 
 	SSH_CHECK(libssh2_channel_request_pty_ex(ssh_con.channel, prefs.terminal_string, (strlen(prefs.terminal_string)), NULL, 0, con.size_x, con.size_y, 0, 0));
 	SSH_CHECK(libssh2_channel_shell(ssh_con.channel));
@@ -517,10 +630,13 @@ ssize_t network_recv_callback(libssh2_socket_t sock, void *buffer,
 	// if we got bytes, return them
 	if (ret >= 0) return ret;
 
-	// if no data, let other threads run, then tell caller to call again
+	// if no data, tell libssh2 to call again; while setting up the
+	// connection libssh2 is in blocking mode and calls again straight away, so
+	// let the rest of the app run first (only this thread uses the session,
+	// so pausing it partway through a libssh2 call is safe)
 	if (ret == kOTNoDataErr && read_thread_command != EXIT)
 	{
-		YieldToAnyThread();
+		if (ssh_con.session == NULL || libssh2_session_get_blocking(ssh_con.session)) YieldToAnyThread();
 		return -EAGAIN;
 	}
 
@@ -547,11 +663,22 @@ ssize_t network_send_callback(libssh2_socket_t sock, const void *buffer,
 	if (ret == kOTFlowErr)
 	{
 		// the send buffer is full (e.g. pasting a lot of text); Open Transport
-		// empties it in the background, so have libssh2 try again. Don't yield
-		// here: this can run on the main thread, inside libssh2, and the read
-		// thread must not use the session at the same time.
+		// empties it in the background. Once connected, libssh2 is in
+		// non-blocking mode and passes this up, and the network thread tries
+		// again on its next pass. While setting up, libssh2 retries straight
+		// away, so let the rest of the app run meanwhile.
+		if (ssh_con.session != NULL && !libssh2_session_get_blocking(ssh_con.session))
+		{
+			flow_blocked_since = 0;
+			return -EAGAIN;
+		}
+
 		if (flow_blocked_since == 0) flow_blocked_since = TickCount();
-		if (TickCount() - flow_blocked_since < 10 * 60) return -EAGAIN;
+		if (TickCount() - flow_blocked_since < 10 * 60)
+		{
+			YieldToAnyThread();
+			return -EAGAIN;
+		}
 	}
 
 	// a lost connection (kOTLookErr) or anything unexpected, or stuck for 10 seconds
@@ -682,6 +809,8 @@ void* read_thread(void* arg)
 	int rc = LIBSSH2_ERROR_NONE;
 	void* edit_menu = GetMenuHandle(MENU_EDIT);
 
+	GetCurrentThread(&network_thread);
+
 	// yield until we're given a command
 	while (read_thread_command == WAIT) YieldToAnyThread();
 
@@ -772,21 +901,59 @@ void* read_thread(void* arg)
 
 	update_window_title(1);
 
+	// from here on, libssh2 calls return instead of waiting, so this thread
+	// can take turns reading, sending and letting the rest of the app run
+	libssh2_session_set_blocking(ssh_con.session, 0);
+
+	// the size we last told the server, while telling it
+	int pty_sending = 0;
+	int pty_sent_x = 0, pty_sent_y = 0;
+
 	// read until failure, command to EXIT, or remote EOF
 	while (read_thread_command == READ && read_thread_state == OPEN && libssh2_channel_eof(ssh_con.channel) == 0)
 	{
-		if (pty_resize_pending)
+		if (!check_network_events()) break;
+
+		flush_send_queue();
+
+		// tell the server about a new window size
+		if (pty_resize_pending || pty_sending)
 		{
-			pty_resize_pending = 0;
-			libssh2_channel_request_pty_size(ssh_con.channel, con.size_x, con.size_y);
+			if (!pty_sending)
+			{
+				pty_resize_pending = 0;
+				pty_sending = 1;
+				pty_sent_x = con.size_x;
+				pty_sent_y = con.size_y;
+			}
+
+			// if it can't be sent yet, libssh2 needs the same call again
+			rc = libssh2_channel_request_pty_size(ssh_con.channel, pty_sent_x, pty_sent_y);
+			if (rc != LIBSSH2_ERROR_EAGAIN)
+			{
+				pty_sending = 0;
+
+				// resized again meanwhile
+				if (con.size_x != pty_sent_x || con.size_y != pty_sent_y) pty_resize_pending = 1;
+			}
 		}
 
-		if (check_network_events()) ssh_read();
+		// read what's arrived, a few buffers at a time so output keeps up,
+		// but not so much that typing and drawing wait
+		for (int i = 0; i < 4 && connection_open(); i++)
+		{
+			if (!ssh_read()) break;
+		}
+
 		YieldToAnyThread();
 	}
 
 	if (read_thread_state == OPEN && libssh2_channel_eof(ssh_con.channel) == 1)
 	{
+		// the server's last output (e.g. "logout") can arrive along with the
+		// end of the session, so show what's left before closing
+		for (int i = 0; i < 64 && ssh_read(); i++) ;
+
 		printf_i("(disconnected by server)");
 	}
 
@@ -801,5 +968,6 @@ done:
 	// release memory and Open Transport, and let the user connect again
 	disconnect();
 
+	network_thread = kNoThreadID;
 	return 0;
 }

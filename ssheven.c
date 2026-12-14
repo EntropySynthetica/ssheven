@@ -457,7 +457,7 @@ void ssh_paste(void)
 	{
 		// sending allocates memory, which could move an unlocked handle
 		HLock(buf);
-		ssh_write(*buf, (size_t)r);
+		ssh_write_all(*buf, (size_t)r);
 		HUnlock(buf);
 	}
 
