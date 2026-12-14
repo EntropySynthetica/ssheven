@@ -105,6 +105,14 @@ void check_cursor(struct ssheven_console* con)
 	}
 }
 
+// a window going to the back stops blinking, with its cursor showing; one
+// coming to the front starts blinking again
+void console_activate(struct ssheven_console* con, int active)
+{
+	if (!active && !con->cursor_state) toggle_cursor(con);
+	con->last_cursor_blink = TickCount();
+}
+
 // convert Quickdraw colors into vterm's ANSI color indexes
 uint8_t qd2idx(int qdc)
 {
@@ -1230,6 +1238,11 @@ void font_size_change(struct ssheven_console* con)
 
 void reset_console(struct ssheven_console* con)
 {
+	// erase this console's window, whichever window is the current port
+	GrafPtr old_port;
+	GetPort(&old_port);
+	SetPort(con->win);
+
 	struct saved_colors save;
 	save_colors(&save);
 
@@ -1239,6 +1252,7 @@ void reset_console(struct ssheven_console* con)
 	EraseRect(&con->win->portRect);
 
 	restore_colors(&save);
+	SetPort(old_port);
 
 	con->cursor_x = 0;
 	con->cursor_y = 0;

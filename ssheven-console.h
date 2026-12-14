@@ -33,6 +33,9 @@ void printf_i(struct session* s, const char* c, ...);
 
 void check_cursor(struct ssheven_console* con);
 
+// the window came to the front (active) or went behind another
+void console_activate(struct ssheven_console* con, int active);
+
 void mouse_click(struct ssheven_console* con, Point p, int click);
 
 void update_console_colors(struct ssheven_console* con);

@@ -41,7 +41,6 @@ struct saved_host
 
 static struct saved_host hosts[MAX_SAVED_HOSTS];
 static int host_count = 0;
-static int menu_connected = 0;
 
 // copy a C string into a Str255
 static void c_to_pstring(const char* c, Str255 out)
@@ -341,15 +340,13 @@ void hosts_setup(void)
 	SetItemMark(menu, ITEM_REMOVE, (CharParameter)MENU_HOSTS_REMOVE);
 
 	rebuild_menus();
-	hosts_menu_update(0);
+	hosts_menu_update();
 }
 
-void hosts_menu_update(int connected)
+void hosts_menu_update(void)
 {
 	MenuHandle menu = GetMenuHandle(MENU_HOSTS);
 	if (menu == NULL) return;
-
-	menu_connected = connected;
 
 	// "Save user@host" for whatever the Connect dialog was last given
 	struct saved_host current;
@@ -376,17 +373,14 @@ void hosts_menu_update(int connected)
 	if (host_count > 0) EnableItem(menu, ITEM_REMOVE);
 	else DisableItem(menu, ITEM_REMOVE);
 
-	// one connection at a time
-	for (int i = 0; i < host_count; i++)
-	{
-		if (connected) DisableItem(menu, (short)(ITEM_FIRST_HOST + i));
-		else EnableItem(menu, (short)(ITEM_FIRST_HOST + i));
-	}
+	// a saved host can always be chosen: if the front window is busy, it
+	// connects in a new window
+	for (int i = 0; i < host_count; i++) EnableItem(menu, (short)(ITEM_FIRST_HOST + i));
 }
 
 static int choose_host(int index)
 {
-	if (menu_connected || index < 0 || index >= host_count) return 0;
+	if (index < 0 || index >= host_count) return 0;
 
 	apply_host(&hosts[index]);
 	return 1;
@@ -406,7 +400,7 @@ int hosts_menu_select(short menu, short item)
 				hosts[host_count++] = current;
 				if (!save_hosts()) SysBeep(10);
 				rebuild_menus();
-				hosts_menu_update(menu_connected);
+				hosts_menu_update();
 			}
 			return 0;
 		}
@@ -423,7 +417,7 @@ int hosts_menu_select(short menu, short item)
 
 		if (!save_hosts()) SysBeep(10);
 		rebuild_menus();
-		hosts_menu_update(menu_connected);
+		hosts_menu_update();
 	}
 
 	return 0;

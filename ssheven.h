@@ -175,6 +175,10 @@ OSErr FSpPathFromLocation(FSSpec* spec, int* length, Handle* fullPath);
 
 pascal void ButtonFrameProc(DialogRef dlg, DialogItemIndex itemNo);
 
-int connect(struct session* s);
-int connect_to_saved_host(struct session* s);
 void disconnect(struct session* s);
+
+// a new terminal window with its own session; NULL if there isn't enough memory
+struct session* new_session(void);
+
+// disconnect a session and close its window
+void close_session(struct session* s);

@@ -438,7 +438,7 @@ resource 'BNDL' (128, purgeable) {
 
 resource 'MBAR' (MBAR_SSHEVEN, preload)
 {
-	{ MENU_APPLE, MENU_FILE, MENU_EDIT, MENU_HOSTS };
+	{ MENU_APPLE, MENU_FILE, MENU_EDIT, MENU_HOSTS, MENU_WINDOW };
 };
 
 resource 'MENU' (MENU_APPLE) {
@@ -456,8 +456,10 @@ resource 'MENU' (MENU_FILE) {
 	allEnabled, enabled;
 	"File";
 	{
+		"New Window", noIcon, "N", noMark, plain;
 		"Connect...", noIcon, "K", noMark, plain;
 		"Disconnect", noIcon, "D", noMark, plain;
+		"Close Window", noIcon, "W", noMark, plain;
 		"-", noIcon, noKey, noMark, plain;
 		"Preferences...", noIcon, noKey, noMark, plain;
 		"-", noIcon, noKey, noMark, plain;
@@ -491,6 +493,15 @@ resource 'MENU' (MENU_HOSTS) {
 		"Save Current Host", noIcon, noKey, noMark, plain;
 		"Remove Host", noIcon, noKey, noMark, plain;
 		"-", noIcon, noKey, noMark, plain;
+	}
+};
+
+/* lists the terminal windows, filled in as they open and close */
+resource 'MENU' (MENU_WINDOW) {
+	MENU_WINDOW, textMenuProc;
+	allEnabled, enabled;
+	"Window";
+	{
 	}
 };
 

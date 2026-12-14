@@ -15,8 +15,8 @@
 // load the saved hosts and fill in the Hosts menu; call after SetMenuBar
 void hosts_setup(void);
 
-// update the Hosts menu for the current settings and connection state
-void hosts_menu_update(int connected);
+// update the Hosts menu for the current settings
+void hosts_menu_update(void);
 
 // handle a choice from the Hosts menu or its Remove submenu; returns 1 if
 // prefs now hold a saved host to connect to

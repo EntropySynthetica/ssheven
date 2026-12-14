@@ -56,10 +56,70 @@ struct session* session_for_window(WindowPtr w)
 	return NULL;
 }
 
+static int start_connection(struct session* s, int ask_host, int* cancelled);
+
 // the session whose window is in front, if any
 static struct session* front_session(void)
 {
 	return session_for_window(FrontWindow());
+}
+
+static int count_sessions(void)
+{
+	int count = 0;
+	for (struct session* s = sessions; s != NULL; s = s->next) count++;
+	return count;
+}
+
+// the session for an item in the Window menu, which lists the oldest first
+// (the session list has the newest first)
+static struct session* session_for_window_menu_item(short item)
+{
+	int index = count_sessions() - item;
+	if (item < 1 || index < 0) return NULL;
+
+	struct session* s = sessions;
+	while (s != NULL && index-- > 0) s = s->next;
+	return s;
+}
+
+// list the terminal windows in the Window menu, checking the front one
+static void update_window_menu(void)
+{
+	static int menu_was_enabled = 1;
+
+	MenuHandle menu = GetMenuHandle(MENU_WINDOW);
+	if (menu == NULL) return;
+
+	for (short i = CountMenuItems(menu); i > 0; i--) DeleteMenuItem(menu, i);
+
+	struct session* front = front_session();
+	int count = count_sessions();
+
+	for (short item = 1; item <= count; item++)
+	{
+		struct session* s = session_for_window_menu_item(item);
+		if (s == NULL) break;
+
+		Str255 title;
+		GetWTitle(s->con.win, title);
+
+		// add a placeholder and then set the text, so characters in the
+		// title aren't taken as menu commands
+		AppendMenu(menu, (ConstStr255Param)"\px");
+		SetMenuItemText(menu, item, title);
+		if (s == front) CheckItem(menu, item, true);
+	}
+
+	// dim the menu title when there are no windows
+	int enabled = count > 0;
+	if (enabled != menu_was_enabled)
+	{
+		if (enabled) EnableItem(menu, 0);
+		else DisableItem(menu, 0);
+		menu_was_enabled = enabled;
+		DrawMenuBar();
+	}
 }
 
 // Dialogs make themselves the current port, and disposing one leaves the
@@ -139,13 +199,22 @@ void update_window_title(struct session* s)
 {
 	char title[256];
 
-	if (s->state == OPEN)
+	// connected, or was (a cancelled or failed connection doesn't count)
+	if (s->state == OPEN || (s->state == DONE && s->hostname[0] != 0))
 	{
 		char host[256], port[256], user[256];
 		pstring_to_c(s->hostname, host, sizeof(host));
 		pstring_to_c(s->port, port, sizeof(port));
 		pstring_to_c(s->username, user, sizeof(user));
 		format_host_label(title, sizeof(title), host, port, user);
+
+		// keep the host in the title after the connection ends, so the
+		// window can still be told apart from the others
+		if (s->state != OPEN)
+		{
+			size_t len = strlen(title);
+			snprintf(title + len, sizeof(title) - len, " (disconnected)");
+		}
 	}
 	else
 	{
@@ -153,6 +222,7 @@ void update_window_title(struct session* s)
 	}
 
 	set_window_title(s->con.win, title, strlen(title));
+	update_window_menu();
 }
 
 void set_terminal_string(void)
@@ -695,14 +765,61 @@ void preferences_window(void)
 	FlushEvents(everyEvent, 0);
 }
 
-// File > Connect... (ask_host) or a saved host: connect in the front window
+// not enough memory for another window: say so in the front one, if any
+static void no_memory_for_window(void)
+{
+	SysBeep(10);
+
+	struct session* front = front_session();
+	if (front != NULL) printf_i(front, "\r\nNot enough memory for another window.\r\n");
+}
+
+// File > New Window
+static void new_window(void)
+{
+	struct session* s = new_session();
+
+	if (s == NULL)
+	{
+		no_memory_for_window();
+		return;
+	}
+
+	printf_i(s, "Choose Connect... from the File menu (Command-K) to connect.\r\n");
+}
+
+// File > Connect... (ask_host) or a saved host: connect in the front window,
+// or in a new one if the front window is connecting or connected already
 static void connect_front(int ask_host)
 {
 	struct session* s = front_session();
-	if (s == NULL || read_thread_running(s)) return;
+	int opened_window = 0;
 
-	int ok = ask_host ? connect(s) : connect_to_saved_host(s);
-	if (!ok) disconnect(s);
+	if (s == NULL || read_thread_running(s))
+	{
+		s = new_session();
+		if (s == NULL)
+		{
+			no_memory_for_window();
+			return;
+		}
+		opened_window = 1;
+	}
+
+	int cancelled = 0;
+	int ok = start_connection(s, ask_host, &cancelled);
+
+	// a window opened just for this goes away again if the dialog was
+	// cancelled; one that failed stays open to show why
+	if (!ok && cancelled && opened_window) close_session(s);
+	else if (!ok) disconnect(s);
+}
+
+// File > Close Window, or the close box: disconnects first
+static void close_window(WindowPtr w)
+{
+	struct session* s = session_for_window(w);
+	if (s != NULL) close_session(s);
 }
 
 // File > Disconnect: also cancels a connection that's still being made
@@ -735,10 +852,12 @@ int process_menu_select(long result)
 			break;
 
 		case MENU_FILE:
-			if (item == 1) connect_front(1);
-			if (item == 2) disconnect_front();
-			if (item == 4) preferences_window();
-			if (item == 6) exit = 1;
+			if (item == 1) new_window();
+			if (item == 2) connect_front(1);
+			if (item == 3) disconnect_front();
+			if (item == 4) close_window(FrontWindow());
+			if (item == 6) preferences_window();
+			if (item == 8) exit = 1;
 			break;
 
 		case MENU_EDIT:
@@ -751,6 +870,13 @@ int process_menu_select(long result)
 			// choosing a saved host puts it in prefs
 			if (hosts_menu_select(menu, item)) connect_front(0);
 			break;
+
+		case MENU_WINDOW:
+		{
+			struct session* s = session_for_window_menu_item(item);
+			if (s != NULL) SelectWindow(s->con.win);
+			break;
+		}
 
 		default:
 			break;
@@ -837,8 +963,14 @@ int handle_keypress(EventRecord* event)
 	{
 		switch (c)
 		{
+			case 'n':
+				new_window();
+				break;
 			case 'k':
 				connect_front(1);
+				break;
+			case 'w':
+				close_window(FrontWindow());
 				break;
 			case 'd':
 				disconnect_front();
@@ -958,10 +1090,14 @@ void event_loop(void)
 			}
 
 			case activateEvt:
-				// the Hosts menu follows the front window's connection
-				front = front_session();
-				hosts_menu_update(front != NULL && read_thread_running(front));
+			{
+				struct session* s = session_for_window((WindowPtr)event.message);
+				if (s != NULL) console_activate(&s->con, (event.modifiers & activeFlag) != 0);
+
+				// the menus follow the front window
+				update_menus();
 				break;
+			}
 
 			case keyDown:
 			case autoKey: // autokey means we're repeating a held down key event
@@ -985,7 +1121,7 @@ void event_loop(void)
 						break;
 
 					case inGoAway:
-						if (TrackGoAway(eventWin, event.where)) exit_event_loop = 1;
+						if (TrackGoAway(eventWin, event.where)) close_window(eventWin);
 						break;
 
 					case inMenuBar:
@@ -1536,17 +1672,23 @@ void update_menus(void)
 
 	int running = read_thread_running(s);
 
-	if (s != NULL && !running) EnableItem(file_menu, 1);
-	else DisableItem(file_menu, 1);
+	// New Window and Connect... are always available: Connect... uses a new
+	// window if the front one is busy
+	EnableItem(file_menu, 1);
+	EnableItem(file_menu, 2);
 
-	if (running) EnableItem(file_menu, 2);
-	else DisableItem(file_menu, 2);
+	if (running) EnableItem(file_menu, 3);
+	else DisableItem(file_menu, 3);
+
+	if (s != NULL) EnableItem(file_menu, 4);
+	else DisableItem(file_menu, 4);
 
 	// paste only while logged in
 	if (s != NULL && s->state == OPEN) EnableItem(edit_menu, 5);
 	else DisableItem(edit_menu, 5);
 
-	hosts_menu_update(running);
+	hosts_menu_update();
+	update_window_menu();
 }
 
 // copy the host, login and key settings from prefs (where the Connect and
@@ -1579,7 +1721,8 @@ static int ask_for_credentials(void)
 
 // ask_host: show the Connect dialog; otherwise connect to the host already in
 // prefs (a saved host), asking only for the password
-static int start_connection(struct session* s, int ask_host)
+// sets *cancelled if a dialog was cancelled
+static int start_connection(struct session* s, int ask_host, int* cancelled)
 {
 	OSStatus err = noErr;
 	int ok = 1;
@@ -1610,7 +1753,11 @@ static int start_connection(struct session* s, int ask_host)
 		ok = ask_for_credentials();
 	}
 
-	if (!ok) printf_i(s, "Cancelled, not connecting.\r\n");
+	if (!ok)
+	{
+		*cancelled = 1;
+		printf_i(s, "Cancelled, not connecting.\r\n");
+	}
 
 	if (ok && !copy_connection_settings(s))
 	{
@@ -1671,16 +1818,6 @@ static int start_connection(struct session* s, int ask_host)
 	update_menus();
 
 	return ok;
-}
-
-int connect(struct session* s)
-{
-	return start_connection(s, 1);
-}
-
-int connect_to_saved_host(struct session* s)
-{
-	return start_connection(s, 0);
 }
 
 void disconnect(struct session* s)
@@ -1831,11 +1968,6 @@ int main(int argc, char** argv)
 	DisableItem(menu, 6);
 	DisableItem(menu, 7);
 	DisableItem(menu, 9);
-
-	// disable connect and disconnect
-	menu = GetMenuHandle(MENU_FILE);
-	DisableItem(menu, 1);
-	DisableItem(menu, 2);
 
 	hosts_setup();
 
