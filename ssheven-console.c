@@ -9,6 +9,7 @@
 #include "ssheven-console.h"
 #include "ssheven-net.h"
 #include "ssheven-unicode.h"
+#include "ssheven-glyphs.h"
 
 #include <string.h>
 
@@ -312,6 +313,49 @@ static short isqrt(short n)
 	short r = 0;
 	while ((r + 1) * (r + 1) <= n) r++;
 	return r;
+}
+
+// draw an icon from ssheven-glyphs.h in the current foreground color, centered
+// in area and as large as fits (scaled up by whole steps, or squeezed down)
+void draw_glyph_icon(int icon, const Rect* area)
+{
+	short w = (short)(area->right - area->left);
+	short h = (short)(area->bottom - area->top);
+
+	short scale = (short)(((w < h) ? w : h) / GLYPH_ICON_SIZE);
+	if (scale < 1) scale = 1;
+
+	short icon_w = (short)(GLYPH_ICON_SIZE * scale);
+	short icon_h = icon_w;
+	if (icon_w > w) icon_w = w;
+	if (icon_h > h) icon_h = h;
+
+	Rect dst;
+	dst.left = (short)(area->left + (w - icon_w) / 2);
+	dst.top = (short)(area->top + (h - icon_h) / 2);
+	dst.right = (short)(dst.left + icon_w);
+	dst.bottom = (short)(dst.top + icon_h);
+
+	BitMap bm;
+	bm.baseAddr = (Ptr)glyph_icon_bits[icon];
+	bm.rowBytes = 2;
+	SetRect(&bm.bounds, 0, 0, 16, GLYPH_ICON_SIZE);
+
+	Rect src;
+	SetRect(&src, 0, 0, GLYPH_ICON_SIZE, GLYPH_ICON_SIZE);
+
+	// srcOr draws the set pixels in the foreground color and leaves the rest
+	CopyBits(&bm, &((GrafPtr)con.win)->portBits, &src, &dst, srcOr, NULL);
+}
+
+// the area an icon in this cell can use: two cells for a double width
+// character, or if the next cell is blank (prompts usually put a space after
+// an icon), otherwise just its own cell
+static Rect glyph_icon_area(int col, int row, int wide, int next_is_blank)
+{
+	Rect area = cell_rect(col, row, con.win->portRect);
+	if (col + 1 < con.size_x && (wide || next_is_blank)) area.right += con.cell_width;
+	return area;
 }
 
 // draw a powerline separator in the current foreground color, filling the cell
@@ -648,7 +692,10 @@ void draw_screen_color(Rect* r)
 
 	char row_text[con.size_x];
 	uint32_t row_shape[con.size_x];
+	signed char row_icon[con.size_x];
+	char row_wide[con.size_x];
 	draw_color row_shape_color[con.size_x];
+	draw_color row_bg[con.size_x];
 	Rect run_rect;
 	short vertical_offset = (short)(r->top + con.cell_height - font_offset + 2);
 	short run_start_col, run_length;
@@ -670,11 +717,18 @@ void draw_screen_color(Rect* r)
 
 			uint32_t glyph = vtsc.chars[0];
 			row_shape[pos.col] = 0;
+			row_icon[pos.col] = (signed char)((glyph > 127) ? glyph_icon_for(glyph) : -1);
+			row_wide[pos.col] = (char)(vtsc.width > 1);
 
 			if (is_powerline_shape(glyph))
 			{
 				// drawn after the row's text, so leave the cell blank
 				row_shape[pos.col] = glyph;
+				row_text[pos.col] = ' ';
+			}
+			else if (row_icon[pos.col] >= 0)
+			{
+				// same for icons
 				row_text[pos.col] = ' ';
 			}
 			else
@@ -694,12 +748,13 @@ void draw_screen_color(Rect* r)
 
 			// two different colors can round to the same Quickdraw color,
 			// which would make the text invisible
-			if (next_fg == next_bg && row_text[pos.col] != ' ')
+			if (next_fg == next_bg && (row_text[pos.col] != ' ' || row_icon[pos.col] >= 0))
 			{
 				next_fg = contrasting(next_bg);
 			}
 
 			row_shape_color[pos.col] = next_fg;
+			row_bg[pos.col] = next_bg;
 
 			next_face = normal;
 			if (vtsc.attrs.bold) next_face |= (condense|bold);
@@ -743,7 +798,7 @@ void draw_screen_color(Rect* r)
 		TextFace(run_face);
 		DrawText(row_text, run_start_col, run_length);
 
-		// then any powerline separators on top
+		// then any powerline separators and icons on top
 		for (int col = 0; col < con.size_x; col++)
 		{
 			if (row_shape[col])
@@ -751,6 +806,16 @@ void draw_screen_color(Rect* r)
 				Rect cell = cell_rect(col, pos.row, con.win->portRect);
 				apply_fg(row_shape_color[col]);
 				draw_powerline_shape(row_shape[col], &cell);
+			}
+			else if (row_icon[col] >= 0)
+			{
+				int next_is_blank = col + 1 < con.size_x && row_text[col + 1] == ' '
+					&& row_shape[col + 1] == 0 && row_icon[col + 1] < 0
+					&& row_bg[col + 1] == row_bg[col];
+
+				Rect area = glyph_icon_area(col, pos.row, row_wide[col], next_is_blank);
+				apply_fg(row_shape_color[col]);
+				draw_glyph_icon(row_icon[col], &area);
 			}
 		}
 
@@ -828,6 +893,8 @@ void draw_screen_fast(Rect* r)
 
 	char row_text[con.size_x];
 	char row_invert[con.size_x];
+	signed char row_icon[con.size_x];
+	char row_wide[con.size_x];
 	Rect cr;
 
 	VTermScreenCell here = {0};
@@ -842,7 +909,12 @@ void draw_screen_fast(Rect* r)
 		{
 			vterm_screen_get_cell(con.vts, pos, &here);
 
-			row_text[pos.col] = cell_to_char(&here);
+			uint32_t glyph = here.chars[0];
+			row_icon[pos.col] = (signed char)((glyph > 127) ? glyph_icon_for(glyph) : -1);
+			row_wide[pos.col] = (char)(here.width > 1);
+
+			// icons are drawn after the row's text, so leave their cells blank
+			row_text[pos.col] = (row_icon[pos.col] >= 0) ? ' ' : cell_to_char(&here);
 
 			bool invert = here.attrs.reverse ^ (i < select_end && i >= select_start);
 			row_invert[pos.col] = invert;
@@ -852,6 +924,18 @@ void draw_screen_fast(Rect* r)
 
 		MoveTo(r->left + 2, vertical_offset);
 		DrawText(row_text, 0, con.size_x);
+
+		for (int col = 0; col < con.size_x; col++)
+		{
+			if (row_icon[col] >= 0)
+			{
+				int next_is_blank = col + 1 < con.size_x && row_text[col + 1] == ' '
+					&& row_icon[col + 1] < 0 && row_invert[col + 1] == row_invert[col];
+
+				Rect area = glyph_icon_area(col, pos.row, row_wide[col], next_is_blank);
+				draw_glyph_icon(row_icon[col], &area);
+			}
+		}
 
 		for (int i = 0; i < con.size_x; i++)
 		{
@@ -1139,6 +1223,7 @@ void console_setup(void)
 	save_colors(&save_font_colors);
 
 	initialize_unicode_map();
+	initialize_glyph_icons();
 
 	BackColor(prefs.bg_color);
 	ForeColor(prefs.fg_color);
