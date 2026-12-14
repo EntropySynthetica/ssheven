@@ -524,7 +524,7 @@ resource 'MENU' (MENU_FONT_SIZE) {
 };
 
 resource 'DLOG' (DLOG_PREFERENCES) {
-	{ 50, 100, 205, 420 },
+	{ 50, 100, 235, 420 },
 	dBoxProc,
 	visible,
 	noGoAway,
@@ -536,10 +536,10 @@ resource 'DLOG' (DLOG_PREFERENCES) {
 
 resource 'DITL' (DITL_PREFERENCES) {
 	{
-		{ 125, 230, 145, 310 },
+		{ 155, 230, 175, 310 },
 		Button { enabled, "OK" };
 
-		{ 190-10-20-5, 320-10-80-5, 190-10+5, 320-10+5 }, /* box for border */
+		{ 151, 226, 179, 314 }, /* box for border, around the OK button */
 		UserItem { enabled };
 
 		{ 10, 35, 28, 130 },
@@ -566,8 +566,11 @@ resource 'DITL' (DITL_PREFERENCES) {
 		{ 100, 150, 119, 300 },
 		Control { enabled, CNTL_PREF_FONT_SIZE };
 
-		{ 125, 10, 145, 90 },
+		{ 155, 10, 175, 90 },
 		Button { enabled, "Cancel" };
+
+		{ 128, 150, 146, 300 },
+		CheckBox { enabled, "Audible bell" };
 
 		/*
 		{ 115, 105, 135, 170 },

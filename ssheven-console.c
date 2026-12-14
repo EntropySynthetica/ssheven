@@ -1079,7 +1079,7 @@ void printf_i(const char* str, ...)
 
 int bell(void* user)
 {
-	SysBeep(30);
+	if (prefs.audible_bell) SysBeep(30);
 
 	return 1;
 }

@@ -173,6 +173,9 @@ int save_prefs(void)
 			i += snprintf(output_buffer+i, write_length-i, "\n\n");
 		}
 
+		// newer settings go after the original ones, so older files still load
+		i += snprintf(output_buffer+i, write_length-i, "%d\n", prefs.audible_bell ? 1 : 0);
+
 		// tell it to write all bytes
 		long int bytes = i;
 		e = FSWrite(prefRefNum, &bytes, output_buffer);
@@ -223,8 +226,33 @@ void init_prefs(void)
 	prefs.fg_color = blackColor;
 	prefs.bg_color = whiteColor;
 	prefs.font_size = 9;
+	prefs.audible_bell = 1;
 
 	prefs.loaded_from_file = 0;
+}
+
+// copy line n (counting from 0) of a preferences file into out, keeping at most
+// out_size - 1 characters and adding a null; returns 0 if there is no line n
+static int get_prefs_line(const char* buffer, int n, char* out, size_t out_size)
+{
+	const char* p = buffer;
+
+	for (int line = 0; line < n; line++)
+	{
+		p = strchr(p, '\n');
+		if (p == NULL) return 0;
+		p++;
+	}
+
+	if (*p == '\0') return 0;
+
+	size_t len = strcspn(p, "\n");
+	if (len > out_size - 1) len = out_size - 1;
+
+	memcpy(out, p, len);
+	out[len] = '\0';
+
+	return 1;
 }
 
 void load_prefs(void)
@@ -255,7 +283,7 @@ void load_prefs(void)
 	// actually read and parse the file
 	long buffer_size = 8192;
 	char* buffer = NULL;
-	buffer = malloc((size_t)buffer_size);
+	buffer = malloc((size_t)buffer_size + 1); // room for a null after a full read
 	prefs.privkey_path = malloc(2048);
 	prefs.pubkey_path = malloc(2048);
 	prefs.pubkey_path[0] = '\0';
@@ -285,13 +313,26 @@ void load_prefs(void)
 	if ((prefs.major_version == SSHEVEN_VERSION_MAJOR) && (prefs.minor_version == SSHEVEN_VERSION_MINOR))
 	{
 		prefs.loaded_from_file = 1;
-		items_got = sscanf(buffer, "%d\n%d\n%d\n%d\n%d\n%d\n%d\n%255[^\n]\n%255[^\n]\n%255[^\n]\n%[^\n]\n%[^\n]",
+		items_got = sscanf(buffer, "%d\n%d\n%d\n%d\n%d\n%d\n%d",
 				&prefs.major_version, &prefs.minor_version,
 				(int*)&prefs.auth_type,
 				(int*)&prefs.display_mode,
-				(int*)&prefs.fg_color, (int*)&prefs.bg_color, (int *)&prefs.font_size,
-				prefs.hostname+1, prefs.username+1, prefs.port+1,
-				prefs.privkey_path, prefs.pubkey_path);
+				(int*)&prefs.fg_color, (int*)&prefs.bg_color, (int *)&prefs.font_size);
+
+		// read the text settings line by line: any of them can be empty, which
+		// would stop sscanf and lose every setting after it
+		get_prefs_line(buffer, 7, prefs.hostname+1, 256);
+		get_prefs_line(buffer, 8, prefs.username+1, 256);
+		get_prefs_line(buffer, 9, prefs.port+1, 256);
+		get_prefs_line(buffer, 10, prefs.privkey_path, 2048);
+		get_prefs_line(buffer, 11, prefs.pubkey_path, 2048);
+
+		// added after 0.9.0; older files don't have it, so keep the default
+		char bell_line[16];
+		if (get_prefs_line(buffer, 12, bell_line, sizeof(bell_line)))
+		{
+			prefs.audible_bell = (atoi(bell_line) != 0);
+		}
 
 		// add the size for the pascal strings
 		prefs.hostname[0] = (unsigned char)strlen(prefs.hostname+1);
@@ -466,11 +507,19 @@ void preferences_window(void)
 	font_size_menu = (ControlHandle)itemH;
 	SetControlValue(font_size_menu, font_size_to_menu_item(prefs.font_size));
 
+	ControlHandle bell_checkbox;
+	GetDialogItem(dlg, 12, &type, &itemH, &box);
+	bell_checkbox = (ControlHandle)itemH;
+	SetControlValue(bell_checkbox, prefs.audible_bell ? 1 : 0);
+
 	// let the modalmanager do everything
 	// stop on ok or cancel
 	short item;
 	do {
 		ModalDialog(NULL, &item);
+
+		// checkboxes don't toggle themselves
+		if (item == 12) SetControlValue(bell_checkbox, !GetControlValue(bell_checkbox));
 	} while(item != 1 && item != 11);
 
 	// save if OK'd
@@ -478,6 +527,7 @@ void preferences_window(void)
 	{
 		// read menu values into prefs
 		prefs.display_mode = GetControlValue(term_type_menu) - 1;
+		prefs.audible_bell = GetControlValue(bell_checkbox);
 
 		// TODO: don't save colors, make it take effect immediately
 		int save_bg = prefs.bg_color;

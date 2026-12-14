@@ -93,6 +93,8 @@ struct preferences
 	int bg_color;
 
 	int font_size;
+
+	int audible_bell; // beep when the terminal rings the bell
 };
 
 extern struct preferences prefs;
