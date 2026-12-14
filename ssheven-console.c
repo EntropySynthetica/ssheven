@@ -1289,6 +1289,12 @@ void console_setup(void)
 	vterm_output_set_callback(con.vterm, output_callback, NULL);
 
 	con.vts = vterm_obtain_screen(con.vterm);
+
+	// full screen programs (vim, htop, less) switch to the alternate screen
+	// and back when they exit, restoring what was there before; libvterm only
+	// does that switch if the alternate screen's buffer exists
+	vterm_screen_enable_altscreen(con.vts, 1);
+
 	vterm_screen_reset(con.vts, 1);
 	vterm_screen_set_callbacks(con.vts, &vtscrcb, NULL);
 

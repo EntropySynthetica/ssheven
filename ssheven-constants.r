@@ -17,7 +17,9 @@
 
 /* requested number of bytes for RAM, used in SIZE resource */
 #define SSHEVEN_MINIMUM_PARTITION   2*1024*1024
-#define SSHEVEN_REQUIRED_PARTITION  SSHEVEN_MINIMUM_PARTITION
+/* preferred size: room for the main and alternate screen buffers of a large
+   window (each up to about 720 KB at 200x100), plus copies while resizing */
+#define SSHEVEN_REQUIRED_PARTITION  4*1024*1024
 
 /* size in bytes for recv and send thread buffers */
 /* making this too large is bad for responsiveness on 68k machines */
