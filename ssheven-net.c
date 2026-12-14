@@ -70,93 +70,108 @@ void end_connection(void)
 {
 	read_thread_state = CLEANUP;
 
-	OSStatus err = noErr;
+	// from here on, network reads that would wait for more data fail instead,
+	// so closing can't get stuck waiting on the server
+	read_thread_command = EXIT;
 
-	if (ssh_con.channel)
+	if (ssh_con.channel != NULL)
 	{
 		libssh2_channel_send_eof(ssh_con.channel);
 		libssh2_channel_close(ssh_con.channel);
 		libssh2_channel_free(ssh_con.channel);
+		ssh_con.channel = NULL;
+	}
+
+	// the session needs closing even without a channel, e.g. after a failed login
+	if (ssh_con.session != NULL)
+	{
 		libssh2_session_disconnect(ssh_con.session, "Normal Shutdown, Thank you for playing");
 		libssh2_session_free(ssh_con.session);
+		ssh_con.session = NULL;
 	}
 
 	libssh2_exit();
 
 	if (ssh_con.endpoint != kOTInvalidEndpointRef)
 	{
+		EndpointRef endpoint = ssh_con.endpoint;
+		OSStatus err = noErr;
+		OTResult rc;
+		OTFlags ot_flags;
+		char discard[64];
+
 		// request to close the TCP connection
-		OTSndOrderlyDisconnect(ssh_con.endpoint);
+		OTSndOrderlyDisconnect(endpoint);
 
 		// Set nonblocking before spinning to flush and shut down
-		OTSetNonBlocking(ssh_con.endpoint);
+		OTSetNonBlocking(endpoint);
 
-close_look:
-		// finish closing the TCP connection
-		int rc = 1;
-		OTFlags ot_flags;
-
-		for (unsigned int n = 0; n < 5; n++) {
+		// every loop here is bounded: an endpoint in an unexpected state
+		// returns errors we don't otherwise check for, and spinning on one
+		// would hang the whole machine
+		for (int pass = 0; pass < 8; pass++)
+		{
 			// discard remaining data so we can finish closing the connection
-			while (rc != kOTLookErr && rc != kOTNoDataErr)
+			int reads = 0;
+			do
 			{
-				rc = OTRcv(ssh_con.endpoint, ssh_con.recv_buffer, 1, &ot_flags);
+				rc = OTRcv(endpoint, discard, sizeof(discard), &ot_flags);
+			} while (rc > 0 && ++reads < 4096);
+
+			// some servers seem to completely kill the socket on login error, and
+			// never send a clean shutdown; if there is no pending data and no pending
+			// shutdown, bail
+			if (rc != kOTLookErr)
+			{
+				OTSndDisconnect(endpoint, NULL);
 			}
 
-		}
-		// some servers seem to completely kill the socket on login error, and
-		// never send a clean shutdown; if there is no pending data and no pending
-		// shutdown, bail
-		if (rc != kOTLookErr) {
-			OTSndDisconnect(ssh_con.endpoint, NULL);
-		}
+			OTResult result = OTLook(endpoint);
+			int data_pending = 0;
 
-		OSStatus result = OTLook(ssh_con.endpoint);
+			switch (result)
+			{
+				case 0x0:
+					break;
+				case T_DISCONNECT:
+					printf_i("Disconnect event received\r\n");
+					OTRcvDisconnect(endpoint, nil);
+					break;
+				case T_DATA:
+				case T_EXDATA:
+					data_pending = 1;
+					break;
+				case T_ORDREL:
+					err = OTRcvOrderlyDisconnect(endpoint);
+					if (err == noErr)
+					{
+						err = OTSndOrderlyDisconnect(endpoint);
+					}
+					break;
+				case T_RESET:
+					printf_i("Connection reset by remote end\r\n");
+					break;
+				case T_DISCONNECTCOMPLETE:
+					printf_i("Disconnect complete\r\n");
+					break;
+				default:
+					if (result < 0) break; // nothing to look at
+					printf_i("Unexpected OTLook result while closing: %d %s\r\n", result, OT_event_string(result));
+					break;
+			}
 
-		switch (result)
-		{
-			case 0x0:
-				break;
-			case T_DISCONNECT:
-				printf_i("Disconnect event received\r\n");
-				OTRcvDisconnect(ssh_con.endpoint, nil);
-				goto ot_unbind;
-				break;
-			case T_DATA:
-			case T_EXDATA:
-				printf_i("Data pending on close\r\n");
-				goto close_look;
-				break;
-			case T_ORDREL:
-				err = OTRcvOrderlyDisconnect(ssh_con.endpoint);
-				if (err == noErr)
-				{
-					err = OTSndOrderlyDisconnect(ssh_con.endpoint);
-				}
-				break;
-			case T_RESET:
-				printf_i("Connection reset by remote end\r\n");
-				goto ot_unbind;
-				break;
-			case T_DISCONNECTCOMPLETE:
-				printf_i("Disconnect complete\r\n");
-				goto ot_unbind;
-				break;
-			default:
-				printf_i("Unexpected OTLook result while closing: %d %s\r\n", result, OT_event_string(result));
-				break;
+			if (!data_pending) break;
 		}
 
-ot_unbind:
 		// release endpoint
-		err = OTUnbind(ssh_con.endpoint);
-		if (err != noErr) printf_i("OTUnbind failed. %d\r\n", err);
+		err = OTUnbind(endpoint);
+		if (err != noErr && err != kOTOutStateErr) printf_i("OTUnbind failed. %d\r\n", err);
 
-		err = OTCloseProvider(ssh_con.endpoint);
-		if (err != noErr) printf_i("OTCloseProvider failed.\r\n");
-
-		// the endpoint is gone, make sure nothing else tries to use it
+		// the endpoint is going away, make sure nothing else tries to use it
 		ssh_con.endpoint = kOTInvalidEndpointRef;
+
+		err = OTCloseProvider(endpoint);
+		if (err != noErr) printf_i("OTCloseProvider failed.\r\n");
 	}
 
 	printf_i("\r\nDisconnected\r\n");
@@ -164,11 +179,12 @@ ot_unbind:
 	read_thread_state = DONE;
 }
 
-
 int check_network_events(void)
 {
 	int ok = 1;
 	OSStatus err = noErr;
+
+	if (ssh_con.endpoint == kOTInvalidEndpointRef) return 0;
 
 	// check if we have any new network events
 	OTResult look_result = OTLook(ssh_con.endpoint);
@@ -447,6 +463,7 @@ ssize_t network_recv_callback(libssh2_socket_t sock, void *buffer,
 	OTFlags ot_flags = 0;
 
 	if (length == 0) return 0;
+	if (ssh_con.endpoint == kOTInvalidEndpointRef) return -1;
 
 	// in non-blocking mode, returns instantly always
 	ret = OTRcv(ssh_con.endpoint, buffer, length, &ot_flags);
@@ -461,42 +478,70 @@ ssize_t network_recv_callback(libssh2_socket_t sock, void *buffer,
 		return -EAGAIN;
 	}
 
-	// if we got anything other than data or nothing, return an error
-	if (ret != kOTNoDataErr) return -1;
-
+	// anything else (including no data when we're closing) is an error
 	return -1;
 }
 
 ssize_t network_send_callback(libssh2_socket_t sock, const void *buffer,
                size_t length, int flags, void **abstract)
 {
-    int ret = -1;
+	// when Open Transport's send buffer filled up, so we can give up if it stays full
+	static unsigned long flow_blocked_since = 0;
 
-    ret = OTSnd(ssh_con.endpoint, (void*) buffer, length, 0);
+	if (ssh_con.endpoint == kOTInvalidEndpointRef) return -1;
 
-    // TODO FIXME handle cases better, i.e. translate error cases
-    if (ret == kOTLookErr)
-    {
-        OTResult lookresult = OTLook(ssh_con.endpoint);
-        //printf("kOTLookErr, reason: %ld\n", lookresult);
+	OTResult ret = OTSnd(ssh_con.endpoint, (void*) buffer, length, 0);
 
-        switch (lookresult)
-        {
-            default:
-               //printf("what?\n");
-               ret = -1;
-               break;
-        }
-    }
+	if (ret >= 0)
+	{
+		flow_blocked_since = 0;
+		return (ssize_t) ret;
+	}
 
-    return (ssize_t) ret;
+	if (ret == kOTFlowErr)
+	{
+		// the send buffer is full (e.g. pasting a lot of text); Open Transport
+		// empties it in the background, so have libssh2 try again. Don't yield
+		// here: this can run on the main thread, inside libssh2, and the read
+		// thread must not use the session at the same time.
+		if (flow_blocked_since == 0) flow_blocked_since = TickCount();
+		if (TickCount() - flow_blocked_since < 10 * 60) return -EAGAIN;
+	}
+
+	// a lost connection (kOTLookErr) or anything unexpected, or stuck for 10 seconds
+	flow_blocked_since = 0;
+	return -1;
 }
 
+// the server sent a disconnect message (e.g. too many login attempts)
 void ssh_end_msg_callback(LIBSSH2_SESSION* session, int reason, const char *message,
            int message_len, const char *language, int language_len,
            void **abstract)
 {
-	printf_i("got a disconnect msg\r\n");
+	char text[128];
+	int n = 0;
+
+	// the message isn't null-terminated and comes from the server: copy only
+	// printable characters
+	if (message != NULL)
+	{
+		for (int i = 0; i < message_len && n < (int)sizeof(text) - 1; i++)
+		{
+			if (message[i] >= 32 && message[i] <= 126) text[n++] = message[i];
+		}
+	}
+	text[n] = '\0';
+
+	printf_i("\r\nServer disconnected: %s\r\n", n > 0 ? text : "(no reason given)");
+}
+
+// lets Open Transport hand time to the main thread while waiting in a
+// synchronous call (looking up or connecting to the host), so the app stays
+// usable and Disconnect can cancel it. Called at interrupt time for other
+// events, so it must do nothing else.
+static pascal void ot_notifier(void* context, OTEventCode code, OTResult result, void* cookie)
+{
+	if (code == kOTSyncIdleEvent) YieldToAnyThread();
 }
 
 int init_connection(char* hostname)
@@ -520,7 +565,19 @@ int init_connection(char* hostname)
 
 	OT_CHECK(OTSetSynchronous(ssh_con.endpoint));
 	OT_CHECK(OTSetBlocking(ssh_con.endpoint));
-	OT_CHECK(OTUseSyncIdleEvents(ssh_con.endpoint, false));
+
+	// without the notifier the whole machine waits in each synchronous call
+	static OTNotifyUPP notifier_upp = NULL;
+	if (notifier_upp == NULL) notifier_upp = NewOTNotifyUPP(ot_notifier);
+
+	if (OTInstallNotifier(ssh_con.endpoint, notifier_upp, NULL) == noErr)
+	{
+		OT_CHECK(OTUseSyncIdleEvents(ssh_con.endpoint, true));
+	}
+	else
+	{
+		OT_CHECK(OTUseSyncIdleEvents(ssh_con.endpoint, false));
+	}
 
 	OT_CHECK(OTBind(ssh_con.endpoint, nil, nil));
 
@@ -533,6 +590,14 @@ int init_connection(char* hostname)
 	sndCall.addr.len = OTInitDNSAddress(&hostDNSAddress, (char *) hostname);
 
 	printf_i("Connecting endpoint... "); YieldToAnyThread();
+
+	// Disconnect may have been chosen while we yielded
+	if (read_thread_command == EXIT)
+	{
+		printf_i("cancelled.\r\n");
+		return 0;
+	}
+
 	OT_CHECK(OTConnect(ssh_con.endpoint, &sndCall, nil));
 	printf_i("done.\r\n"); YieldToAnyThread();
 
@@ -551,7 +616,7 @@ int init_connection(char* hostname)
 	// register callbacks
 	libssh2_session_callback_set2(ssh_con.session, LIBSSH2_CALLBACK_SEND, (libssh2_cb_generic*)network_send_callback);
 	libssh2_session_callback_set2(ssh_con.session, LIBSSH2_CALLBACK_RECV, (libssh2_cb_generic*)network_recv_callback);
-	libssh2_session_callback_set2(ssh_con.session, LIBSSH2_CALLBACK_DISCONNECT, (libssh2_cb_generic*)network_recv_callback);
+	libssh2_session_callback_set2(ssh_con.session, LIBSSH2_CALLBACK_DISCONNECT, (libssh2_cb_generic*)ssh_end_msg_callback);
 
 	long unsigned s = TickCount();
 	printf_i("Beginning SSH session handshake... "); YieldToAnyThread();
@@ -569,35 +634,28 @@ void* read_thread(void* arg)
 {
 	int ok = 1;
 	int rc = LIBSSH2_ERROR_NONE;
+	void* edit_menu = GetMenuHandle(MENU_EDIT);
 
 	// yield until we're given a command
 	while (read_thread_command == WAIT) YieldToAnyThread();
 
-	if (read_thread_command == EXIT)
-	{
-		return 0;
-	}
+	if (read_thread_command == EXIT) goto done;
 
 	// connect
 	ok = init_connection(prefs.hostname+1);
-
-	if (!ok)
-	{
-		read_thread_state = DONE;
-		return 0;
-	}
+	if (!ok) goto done;
 
 	YieldToAnyThread();
 
 	// check the server pub key vs. known hosts
-	if (ok)
+	if (ok && read_thread_command != EXIT)
 	{
 		ok = known_hosts();
 		if (!ok) printf_i("Rejected server public key!\r\n");
 	}
 
 	// actually log in
-	if (ok)
+	if (ok && read_thread_command != EXIT)
 	{
 		printf_i("Authenticating... "); YieldToAnyThread();
 
@@ -609,7 +667,7 @@ void* read_thread(void* arg)
 		{
 			rc = libssh2_userauth_publickey_fromfile_ex(ssh_con.session,
 				prefs.username+1,
-				(unsigned int)(prefs.username[0]),
+				(unsigned int)PSTRLEN(prefs.username),
 				prefs.pubkey_path,
 				prefs.privkey_path,
 				prefs.password+1);
@@ -622,7 +680,8 @@ void* read_thread(void* arg)
 		else
 		{
 			printf_i("failed!\r\n");
-			if (rc == LIBSSH2_ERROR_AUTHENTICATION_FAILED && prefs.auth_type == USE_PASSWORD) StopAlert(ALRT_PW_FAIL, nil);
+			if (read_thread_command == EXIT) ; // cancelled, no need for an alert
+			else if (rc == LIBSSH2_ERROR_AUTHENTICATION_FAILED && prefs.auth_type == USE_PASSWORD) StopAlert(ALRT_PW_FAIL, nil);
 			else if (rc == LIBSSH2_ERROR_FILE) StopAlert(ALRT_FILE_FAIL, nil);
 			else if (rc == LIBSSH2_ERROR_PUBLICKEY_UNVERIFIED)
 			{
@@ -641,25 +700,29 @@ void* read_thread(void* arg)
 	save_prefs();
 
 	// if we logged in, open and set up the tty
-	if (ok)
+	if (ok && read_thread_command != EXIT)
 	{
-		libssh2_channel_handle_extended_data2(ssh_con.channel, LIBSSH2_CHANNEL_EXTENDED_DATA_MERGE);
 		ssh_con.channel = libssh2_channel_open_session(ssh_con.session);
-		ok = ssh_setup_terminal();
+
+		if (ssh_con.channel == NULL)
+		{
+			printf_i("Failed to open a session channel.\r\n");
+			ok = 0;
+		}
+		else
+		{
+			libssh2_channel_handle_extended_data2(ssh_con.channel, LIBSSH2_CHANNEL_EXTENDED_DATA_MERGE);
+			ok = ssh_setup_terminal();
+		}
+
 		YieldToAnyThread();
 	}
 
 	// if we failed, close everything and exit
-	if (!ok || (read_thread_state != OPEN))
-	{
-		end_connection();
-		disconnect();
-		return 0;
-	}
+	if (!ok || read_thread_state != OPEN || read_thread_command != READ) goto done;
 
 	// if we connected, allow pasting
-	void* menu = GetMenuHandle(MENU_EDIT);
-	EnableItem(menu, 5);
+	EnableItem(edit_menu, 5);
 
 	// read until failure, command to EXIT, or remote EOF
 	while (read_thread_command == READ && read_thread_state == OPEN && libssh2_channel_eof(ssh_con.channel) == 0)
@@ -674,21 +737,20 @@ void* read_thread(void* arg)
 		YieldToAnyThread();
 	}
 
-	if (libssh2_channel_eof(ssh_con.channel))
+	if (read_thread_state == OPEN && libssh2_channel_eof(ssh_con.channel) == 1)
 	{
 		printf_i("(disconnected by server)");
 	}
 
-	// if we still have a connection, close it
+done:
+	// every way out comes through here, so the connection is always closed
+	// and everything released, however far we got
 	if (read_thread_state != DONE) end_connection();
 
 	// disallow pasting after connection is closed
-	DisableItem(menu, 5);
+	DisableItem(edit_menu, 5);
 
-	// If the remote server closes the client connection unexpectedly, call disconnect()
-	// to release memory and avoid the user having to manually select Disconnect and then
-	// Connect.. from the file menu.
-
+	// release memory and Open Transport, and let the user connect again
 	disconnect();
 
 	return 0;

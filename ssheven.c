@@ -35,6 +35,20 @@ enum THREAD_STATE read_thread_state = UNINITIALIZED;
 // the network read thread, so we can wait for it to finish before quitting
 static ThreadID read_thread_id = kNoThreadID;
 
+// whether the read thread exists (connecting, connected or closing)
+static int read_thread_running(void)
+{
+	ThreadState state;
+
+	if (read_thread_id == kNoThreadID) return 0;
+
+	// the Thread Manager disposes of threads when they return
+	if (GetThreadState(read_thread_id, &state) == noErr) return 1;
+
+	read_thread_id = kNoThreadID;
+	return 0;
+}
+
 // whether InitOpenTransport succeeded and still needs a CloseOpenTransport
 static int open_transport_initialized = 0;
 
@@ -675,13 +689,14 @@ int handle_keypress(EventRecord* event)
 		switch (c)
 		{
 			case 'k':
-				if (read_thread_state == UNINITIALIZED || read_thread_state == DONE)
+				if (!read_thread_running())
 				{
 					if (connect() == 0) disconnect();
 				}
 				break;
 			case 'd':
-				if (read_thread_state == OPEN) disconnect();
+				// also cancels a connection that's still being made
+				if (read_thread_running()) disconnect();
 				break;
 			case 'q':
 				return 1;
@@ -1319,7 +1334,10 @@ int connect(void)
 	OSStatus err = noErr;
 	int ok = 1;
 
-	ok = safety_checks();
+	// already connecting or connected
+	if (read_thread_running()) return 1;
+
+	if (!safety_checks()) return 0;
 
 	// reset the console if we have any crap from earlier
 	if (read_thread_state == DONE) reset_console();
@@ -1365,10 +1383,16 @@ int connect(void)
 	{
 		err = NewThread(kCooperativeThread, read_thread, NULL, 100000, kCreateIfNeeded, NULL, &read_thread_id);
 
-		if (err < 0)
+		if (err != noErr || read_thread_id == kNoThreadID)
 		{
 			printf_i("Failed to create network read thread.\r\n");
+			read_thread_id = kNoThreadID;
 			ok = 0;
+		}
+		else
+		{
+			// the thread doesn't run until we yield
+			read_thread_state = CONNECTING;
 		}
 	}
 
@@ -1388,12 +1412,30 @@ int connect(void)
 
 void disconnect(void)
 {
-	// tell the read thread to finish, then let it run to actually do so
+	// the read thread calls this as it finishes, and the main thread calls it
+	// to stop the read thread
+	ThreadID current = kNoThreadID;
+	int on_read_thread = read_thread_id != kNoThreadID
+		&& GetCurrentThread(&current) == noErr
+		&& current == read_thread_id;
+
+	// tell the read thread to finish
 	read_thread_command = EXIT;
 
-	if (read_thread_state != UNINITIALIZED)
+	if (!on_read_thread && read_thread_running())
 	{
-		while (read_thread_state != DONE)
+		// while connecting, the read thread may be waiting in a synchronous
+		// Open Transport call (looking up or connecting to the host), which
+		// won't notice EXIT: cancel it
+		if (read_thread_state == CONNECTING && ssh_con.endpoint != kOTInvalidEndpointRef)
+		{
+			OTCancelSynchronousCalls(ssh_con.endpoint, kOTCanceledErr);
+		}
+
+		// let it run until it has closed the connection and returned (it
+		// calls disconnect() itself on the way out); freeing anything before
+		// then would pull memory out from under it
+		while (read_thread_running())
 		{
 			BeginUpdate(con.win);
 			draw_screen(&(con.win->portRect));
@@ -1413,19 +1455,14 @@ void disconnect(void)
 		ssh_con.send_buffer = NULL;
 	}
 
-	// disconnect() runs from both the main thread and the read thread, so
-	// clear each thing before releasing it to make sure it only happens once
-	if (ssh_con.endpoint != kOTInvalidEndpointRef)
-	{
-		EndpointRef endpoint = ssh_con.endpoint;
-		ssh_con.endpoint = kOTInvalidEndpointRef;
-		OTCancelSynchronousCalls(endpoint, kOTCanceledErr);
-	}
+	// the read thread closes the endpoint; if one is somehow left over,
+	// CloseOpenTransport closes it
+	ssh_con.endpoint = kOTInvalidEndpointRef;
 
 	if (open_transport_initialized)
 	{
 		open_transport_initialized = 0;
-		CloseOpenTransport(); // also closes any endpoints still open
+		CloseOpenTransport();
 	}
 
 	// allow connecting if we're disconnected
@@ -1514,16 +1551,10 @@ int main(int argc, char** argv)
 
 	event_loop();
 
-	if (read_thread_command != EXIT) disconnect();
-
-	// let the read thread run until it has actually returned: quitting while
-	// it is still alive would leave it running on memory that's been freed
-	if (read_thread_id != kNoThreadID)
-	{
-		ThreadState state;
-		while (GetThreadState(read_thread_id, &state) == noErr) YieldToAnyThread();
-		read_thread_id = kNoThreadID;
-	}
+	// stops the read thread and waits for it to return (quitting while it's
+	// still alive would leave it running on memory that's been freed), and
+	// closes Open Transport; safe to call when it's already been done
+	disconnect();
 
 	if (con.vterm != NULL) vterm_free(con.vterm);
 
