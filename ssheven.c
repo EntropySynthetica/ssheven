@@ -161,6 +161,11 @@ int save_prefs(void)
 		size_t write_length = 8192;
 
 		char* output_buffer = malloc(write_length);
+		if (output_buffer == NULL)
+		{
+			FSClose(prefRefNum);
+			return 0;
+		}
 		memset(output_buffer, 0, write_length);
 
 		long int i = snprintf(output_buffer, write_length, "%d\n%d\n", SSHEVEN_VERSION_MAJOR, SSHEVEN_VERSION_MINOR);
@@ -196,6 +201,8 @@ int save_prefs(void)
 		// FSWrite sets bytes to the actual number of bytes written
 
 		if (e != noErr || (bytes != i)) ok = 0;
+
+		free(output_buffer);
 	}
 
 	// close the file
@@ -247,6 +254,9 @@ void init_prefs(void)
 
 // copy line n (counting from 0) of a preferences file into out, keeping at most
 // out_size - 1 characters and adding a null; returns 0 if there is no line n
+short qd_color_to_menu_item(int qd_color);
+short font_size_to_menu_item(int font_size);
+
 static int get_prefs_line(const char* buffer, int n, char* out, size_t out_size)
 {
 	const char* p = buffer;
@@ -298,8 +308,21 @@ void load_prefs(void)
 	long buffer_size = 8192;
 	char* buffer = NULL;
 	buffer = malloc((size_t)buffer_size + 1); // room for a null after a full read
-	prefs.privkey_path = malloc(2048);
-	prefs.pubkey_path = malloc(2048);
+	char* privkey_path = malloc(2048);
+	char* pubkey_path = malloc(2048);
+
+	// not enough memory: keep the defaults
+	if (buffer == NULL || privkey_path == NULL || pubkey_path == NULL)
+	{
+		free(buffer);
+		free(privkey_path);
+		free(pubkey_path);
+		FSClose(prefRefNum);
+		return;
+	}
+
+	prefs.privkey_path = privkey_path;
+	prefs.pubkey_path = pubkey_path;
 	prefs.pubkey_path[0] = '\0';
 	prefs.privkey_path[0] = '\0';
 
@@ -310,8 +333,11 @@ void load_prefs(void)
 	prefs.port[0] = 0;
 	prefs.port[1] = 0;
 
+	// eofErr just means the file is shorter than the buffer
 	e = FSRead(prefRefNum, &buffer_size, (void*)buffer);
-	e = FSClose(prefRefNum);
+	if (e != noErr && e != eofErr) buffer_size = 0;
+	if (buffer_size < 0) buffer_size = 0;
+	FSClose(prefRefNum);
 
 	// last byte of a string must be null before sscanf and friends
 	buffer[buffer_size] = 0;
@@ -348,6 +374,14 @@ void load_prefs(void)
 			prefs.audible_bell = (atoi(bell_line) != 0);
 		}
 
+		// a damaged file mustn't give settings that break drawing (a zero
+		// font size would divide by zero when resizing)
+		if (font_size_to_menu_item(prefs.font_size) == 1) prefs.font_size = 9;
+		if (prefs.display_mode != FASTEST && prefs.display_mode != COLOR) prefs.display_mode = FASTEST;
+		if (prefs.auth_type != USE_KEY && prefs.auth_type != USE_PASSWORD) prefs.auth_type = USE_PASSWORD;
+		if (qd_color_to_menu_item(prefs.fg_color) == 1 && prefs.fg_color != blackColor) prefs.fg_color = blackColor;
+		if (qd_color_to_menu_item(prefs.bg_color) == 1 && prefs.bg_color != blackColor) prefs.bg_color = whiteColor;
+
 		// add the size for the pascal strings
 		prefs.hostname[0] = (unsigned char)strlen(prefs.hostname+1);
 		prefs.username[0] = (unsigned char)strlen(prefs.username+1);
@@ -381,6 +415,7 @@ pascal void ButtonFrameProc(DialogRef dlg, DialogItemIndex itemNo)
 void display_about_box(void)
 {
 	DialogRef about = GetNewDialog(DLOG_ABOUT, 0, (WindowPtr)-1);
+	if (about == NULL) return;
 
 	UpdateDialog(about, about->visRgn);
 
@@ -397,11 +432,16 @@ void ssh_paste(void)
 	// GetScrap requires a handle, not a raw buffer
 	// it will increase the size of the handle if needed
 	Handle buf = NewHandle(256);
+	if (buf == NULL) return;
+
 	long r = GetScrap(buf, 'TEXT', 0);
 
 	if (r > 0)
 	{
+		// sending allocates memory, which could move an unlocked handle
+		HLock(buf);
 		ssh_write(*buf, (size_t)r);
+		HUnlock(buf);
 	}
 
 	DisposeHandle(buf);
@@ -411,13 +451,19 @@ void ssh_copy(void)
 {
 	char* selection = NULL;
 	size_t len = get_selection(&selection);
-	if (selection == NULL || len == 0) return;
+	if (selection == NULL || len == 0)
+	{
+		free(selection);
+		return;
+	}
 
 	OSStatus e = ZeroScrap();
 	if (e != noErr) printf_i("Failed to ZeroScrap!");
 
 	e = PutScrap((unsigned long)len, 'TEXT', selection);
 	if (e != noErr) printf_i("Failed to PutScrap!");
+
+	free(selection);
 }
 
 short qd_color_to_menu_item(int qd_color)
@@ -485,6 +531,7 @@ short menu_item_to_font_size(int menu_item)
 void preferences_window(void)
 {
 	DialogPtr dlg = GetNewDialog(DLOG_PREFERENCES, 0, (WindowPtr)-1);
+	if (dlg == NULL) return;
 	InitCursor();
 
 	// select all text in dialog item 4 (the hostname one)
@@ -936,6 +983,7 @@ int password_dialog(short dialog_resource)
 	DialogItemType type;
 
 	dlog = GetNewDialog(dialog_resource, 0, (WindowPtr) - 1);
+	if (dlog == NULL) return 0;
 
 	// draw default button indicator around the connect button
 	GetDialogItem(dlog, 2, &type, &itemH, &box);
@@ -950,7 +998,7 @@ int password_dialog(short dialog_resource)
 	// read out of the hidden text box
 	GetDialogItem(dlog, 5, &type, &itemH, &box);
 	GetDialogItemText(itemH, (unsigned char*)prefs.password);
-	prefs.password[prefs.password[0] + 1] = '\0'; // set C null at end of pstring
+	prefs.password[PSTRLEN(prefs.password) + 1] = '\0'; // set C null at end of pstring
 	prefs.auth_type = USE_PASSWORD;
 
 	DisposeDialog(dlog);
@@ -1063,42 +1111,57 @@ Handle *fullPath)		/* Handle to path. */
 	return err;
 }
 
-int key_dialog(void)
+// asks for a file, and returns its full path as a malloc'd C string, or NULL
+// if the user cancelled or something failed
+static char* choose_file_path(void)
 {
+	StandardFileReply reply;
 	Handle full_path = NULL;
 	int path_length = 0;
 
+	StandardGetFile(NULL, 0, NULL, &reply);
+
+	// the reply's file is only valid if the user picked one
+	if (!reply.sfGood) return NULL;
+
+	if (FSpPathFromLocation(&reply.sfFile, &path_length, &full_path) != noErr || full_path == NULL)
+	{
+		return NULL;
+	}
+
+	char* path = malloc((size_t)(path_length+1));
+	if (path != NULL)
+	{
+		memcpy(path, *full_path, (size_t)path_length);
+		path[path_length] = '\0';
+	}
+
+	DisposeHandle(full_path);
+	return path;
+}
+
+int key_dialog(void)
+{
 	// if we don't have a saved pubkey path, ask for one
 	if (prefs.pubkey_path == NULL || prefs.pubkey_path[0] == '\0')
 	{
 		NoteAlert(ALRT_PUBKEY, nil);
-		StandardFileReply pubkey;
-		StandardGetFile(NULL, 0, NULL, &pubkey);
-		FSpPathFromLocation(&pubkey.sfFile, &path_length, &full_path);
-		prefs.pubkey_path = malloc((size_t)(path_length+1));
-		strncpy(prefs.pubkey_path, (char*)(*full_path), (size_t)(path_length+1));
-		DisposeHandle(full_path);
+		char* path = choose_file_path();
 
 		// if the user hit cancel, 0
-		if (!pubkey.sfGood) return 0;
+		if (path == NULL) return 0;
+		prefs.pubkey_path = path;
 	}
-
-	path_length = 0;
-	full_path = NULL;
 
 	// if we don't have a saved privkey path, ask for one
 	if (prefs.privkey_path == NULL || prefs.privkey_path[0] == '\0')
 	{
 		NoteAlert(ALRT_PRIVKEY, nil);
-		StandardFileReply privkey;
-		StandardGetFile(NULL, 0, NULL, &privkey);
-		FSpPathFromLocation(&privkey.sfFile, &path_length, &full_path);
-		prefs.privkey_path = malloc((size_t)(path_length+1));
-		strncpy(prefs.privkey_path, (char*)(*full_path), (size_t)(path_length+1));
-		DisposeHandle(full_path);
+		char* path = choose_file_path();
 
 		// if the user hit cancel, 0
-		if (!privkey.sfGood) return 0;
+		if (path == NULL) return 0;
+		prefs.privkey_path = path;
 	}
 
 	// get the key decryption password
@@ -1111,6 +1174,7 @@ int key_dialog(void)
 int intro_dialog(void)
 {
 	DialogPtr dlg = GetNewDialog(DLOG_CONNECT, 0, (WindowPtr)-1);
+	if (dlg == NULL) return 0;
 	InitCursor();
 
 	DialogItemType type;
@@ -1181,12 +1245,14 @@ int intro_dialog(void)
 	memset(&(prefs.hostname), 0, 514); // zero it all to make sure we have a C null terminator
 	GetDialogItemText((Handle)address_text_box, (unsigned char*)prefs.hostname);
 
-	GetDialogItemText((Handle)port_text_box, (unsigned char*)prefs.hostname+prefs.hostname[0]+1);
-	prefs.hostname[prefs.hostname[0]+1] = ':';
+	// (PSTRLEN: a host name over 127 characters would otherwise give a
+	// negative length and write before the buffer)
+	GetDialogItemText((Handle)port_text_box, (unsigned char*)prefs.hostname+PSTRLEN(prefs.hostname)+1);
+	prefs.hostname[PSTRLEN(prefs.hostname)+1] = ':';
 
 	// save the port the user typed (now after the ':' in prefs.hostname) into
 	// prefs.port as a pascal string, keeping a C null terminator after it
-	char* port_start = prefs.hostname + prefs.hostname[0] + 2;
+	char* port_start = prefs.hostname + PSTRLEN(prefs.hostname) + 2;
 	size_t port_len = strlen(port_start);
 	if (port_len == 0)
 	{
@@ -1200,7 +1266,7 @@ int intro_dialog(void)
 	prefs.port[0] = (char)port_len;
 
 	GetDialogItemText((Handle)username_text_box, (unsigned char*)prefs.username);
-	prefs.username[prefs.username[0] + 1] = '\0';
+	prefs.username[PSTRLEN(prefs.username) + 1] = '\0';
 
 	int use_password = GetControlValue(password_radio);
 

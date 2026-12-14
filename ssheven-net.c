@@ -22,15 +22,21 @@ volatile int pty_resize_pending = 0;
 
 void ssh_write(char* buf, size_t len)
 {
-	if (read_thread_state == OPEN && read_thread_command != EXIT)
+	// libssh2 writes at most one packet's worth at a time, so a big paste
+	// takes several calls
+	while (len > 0 && read_thread_state == OPEN && read_thread_command != EXIT)
 	{
-		int r = libssh2_channel_write(ssh_con.channel, buf, len);
+		ssize_t r = libssh2_channel_write(ssh_con.channel, buf, len);
 
 		if (r < 1)
 		{
 			printf_i("Failed to write to channel, closing connection.\r\n");
 			read_thread_command = EXIT;
+			return;
 		}
+
+		buf += r;
+		len -= (size_t)r;
 	}
 }
 
@@ -249,10 +255,16 @@ char* host_hash(void)
 {
 	size_t length = 0;
 	char* human_readable = malloc(66);
+	if (human_readable == NULL) return NULL;
 	memset(human_readable, 0, 66);
-	const char* host_key_hash = NULL;
 
-	host_key_hash = libssh2_hostkey_hash(ssh_con.session, LIBSSH2_HOSTKEY_HASH_SHA256);
+	const char* host_key_hash = libssh2_hostkey_hash(ssh_con.session, LIBSSH2_HOSTKEY_HASH_SHA256);
+	if (host_key_hash == NULL)
+	{
+		free(human_readable);
+		return NULL;
+	}
+
 	mbedtls_base64_encode((unsigned char*)human_readable+1, 64, &length, (unsigned const char*)host_key_hash, 32);
 
 	human_readable[0] = (unsigned char)length;
@@ -260,9 +272,10 @@ char* host_hash(void)
 	return human_readable;
 }
 
+// returns the known hosts file's full path as a malloc'd C string, creating
+// the file if needed, or NULL if that fails
 char* known_hosts_full_path(int* found)
 {
-	int ok = 1;
 	short foundVRefNum = 0;
 	long foundDirID = 0;
 	FSSpec known_hosts_file;
@@ -273,26 +286,29 @@ char* known_hosts_full_path(int* found)
 
 	// find the preferences folder on the system disk, create folder if needed
 	OSErr e = FindFolder(kOnSystemDisk, kPreferencesFolderType, kCreateFolder, &foundVRefNum, &foundDirID);
-	if (e != noErr) ok = 0;
+	if (e != noErr) return NULL;
 
-	// make an FSSpec for the new file we want to make
-	if (ok)
-	{
-		e = FSMakeFSSpec(foundVRefNum, foundDirID, (ConstStr255Param)"\pknown_hosts", &known_hosts_file);
+	// make an FSSpec for the file
+	e = FSMakeFSSpec(foundVRefNum, foundDirID, (ConstStr255Param)"\pknown_hosts", &known_hosts_file);
 
-		// if the file exists, we found it else make an empty one
-		if (e == noErr) *found = 1;
-		else if (e == noErr) e = FSpCreate(&known_hosts_file, creator_type, pref_type, smSystemScript);
+	// if the file exists, we found it, else make an empty one
+	if (e == noErr) *found = 1;
+	else if (e == fnfErr) e = FSpCreate(&known_hosts_file, creator_type, pref_type, smSystemScript);
 
-		if (e != noErr) ok = 0;
-	}
+	if (e != noErr) return NULL;
 
-	Handle full_path_handle;
-	int path_length;
+	Handle full_path_handle = NULL;
+	int path_length = 0;
 
-	FSpPathFromLocation(&known_hosts_file, &path_length, &full_path_handle);
+	e = FSpPathFromLocation(&known_hosts_file, &path_length, &full_path_handle);
+	if (e != noErr || full_path_handle == NULL) return NULL;
+
 	char* full_path = malloc((size_t)(path_length+1));
-	strncpy(full_path, (char*)(*full_path_handle), (size_t)(path_length+1));
+	if (full_path != NULL)
+	{
+		memcpy(full_path, *full_path_handle, (size_t)path_length);
+		full_path[path_length] = '\0';
+	}
 	DisposeHandle(full_path_handle);
 
 	return full_path;
@@ -306,6 +322,7 @@ int known_hosts(void)
 
 	char* known_hosts_file_path = known_hosts_full_path(&known_hosts_file_exists);
 	char* hash_string = NULL;
+	DialogPtr dlg = NULL;
 
 	size_t key_len = 0;
 	int key_type = 0;
@@ -313,7 +330,22 @@ int known_hosts(void)
 
 	LIBSSH2_KNOWNHOSTS* known_hosts = libssh2_knownhost_init(ssh_con.session);
 
-	if (known_hosts_file_exists)
+	// without the key, or the list to check it against, we can't tell if
+	// the server is who it says it is
+	if (host_key == NULL || known_hosts == NULL)
+	{
+		printf_i("Couldn't check the server's public key.\r\n");
+		if (known_hosts != NULL) libssh2_knownhost_free(known_hosts);
+		free(known_hosts_file_path);
+		return 0;
+	}
+
+	// the key can still be checked and accepted, just not saved
+	if (known_hosts_file_path == NULL)
+	{
+		printf_i("Couldn't open the known hosts file.\r\n");
+	}
+	else if (known_hosts_file_exists)
 	{
 		// load known hosts file
 
@@ -331,9 +363,9 @@ int known_hosts(void)
 	if (safe_to_connect)
 	{
 		// hostnames need to be either plain or of the format "[host]:port"
-		prefs.hostname[prefs.hostname[0]+1] = '\0';
+		prefs.hostname[PSTRLEN(prefs.hostname)+1] = '\0';
 		int e = libssh2_knownhost_check(known_hosts, prefs.hostname+1, host_key, key_len, LIBSSH2_KNOWNHOST_TYPE_PLAIN | LIBSSH2_KNOWNHOST_KEYENC_RAW, NULL);
-		prefs.hostname[prefs.hostname[0]+1] = ':';
+		prefs.hostname[PSTRLEN(prefs.hostname)+1] = ':';
 
 		switch (e)
 		{
@@ -366,8 +398,18 @@ int known_hosts(void)
 	if (safe_to_connect && !recognized_key)
 	{
 		// ask the user if the key is OK
-		DialogPtr dlg = GetNewDialog(DLOG_NEW_HOST, 0, (WindowPtr)-1);
+		dlg = hash_string != NULL ? GetNewDialog(DLOG_NEW_HOST, 0, (WindowPtr)-1) : NULL;
 
+		// if we can't ask, don't trust it
+		if (dlg == NULL)
+		{
+			printf_i("Couldn't ask whether to trust the server's public key.\r\n");
+			safe_to_connect = 0;
+		}
+	}
+
+	if (safe_to_connect && !recognized_key)
+	{
 		DialogItemType type;
 		Handle itemH;
 		Rect box;
@@ -398,7 +440,11 @@ int known_hosts(void)
 		DisposeDialog(dlg);
 		set_console_port();
 		FlushEvents(everyEvent, 0);
+	}
 
+	// save the key the user accepted, so we recognize it next time
+	if (safe_to_connect && !recognized_key && known_hosts_file_path != NULL)
+	{
 		printf_i("Saving host and key... ");
 
 		int save_type = 0;
@@ -433,9 +479,9 @@ int known_hosts(void)
 		}
 
 		// hostnames need to be either plain or of the format "[host]:port"
-		prefs.hostname[prefs.hostname[0]+1] = '\0';
+		prefs.hostname[PSTRLEN(prefs.hostname)+1] = '\0';
 		int e = libssh2_knownhost_addc(known_hosts, prefs.hostname+1, NULL, host_key, key_len, NULL, 0, save_type, NULL);
-		prefs.hostname[prefs.hostname[0]+1] = ':';
+		prefs.hostname[PSTRLEN(prefs.hostname)+1] = ':';
 
 		if (e != 0) printf_i("failed to add to known hosts: %s\r\n", libssh2_error_string(e));
 		else

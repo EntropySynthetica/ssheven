@@ -638,6 +638,11 @@ size_t get_selection(char** selection)
 	size_t len = MAX(a,b) - MIN(a,b) + 1;
 
 	char* output = malloc(len);
+	if (output == NULL)
+	{
+		*selection = NULL;
+		return 0;
+	}
 
 	int start_row = MIN(con.select_start_y, con.select_end_y);
 	int start_col = MIN(con.select_start_x, con.select_end_x);
