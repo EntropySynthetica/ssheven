@@ -32,6 +32,12 @@ struct preferences prefs;
 enum THREAD_COMMAND read_thread_command = WAIT;
 enum THREAD_STATE read_thread_state = UNINITIALIZED;
 
+// the network read thread, so we can wait for it to finish before quitting
+static ThreadID read_thread_id = kNoThreadID;
+
+// whether InitOpenTransport succeeded and still needs a CloseOpenTransport
+static int open_transport_initialized = 0;
+
 const uint8_t ascii_to_control_code[256] = {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 27, 28, 29, 30, 31, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255};
 
 // maps virtual keycodes to (hopefully) ascii characters
@@ -1241,6 +1247,10 @@ int connect(void)
 			printf_i("Failed to initialize Open Transport.\r\n");
 			ok = 0;
 		}
+		else
+		{
+			open_transport_initialized = 1;
+		}
 	}
 
 	if (ok)
@@ -1257,7 +1267,7 @@ int connect(void)
 
 	// create the network read/print thread
 	read_thread_command = WAIT;
-	ThreadID read_thread_id = 0;
+	read_thread_id = kNoThreadID;
 
 	if (ok)
 	{
@@ -1311,11 +1321,19 @@ void disconnect(void)
 		ssh_con.send_buffer = NULL;
 	}
 
+	// disconnect() runs from both the main thread and the read thread, so
+	// clear each thing before releasing it to make sure it only happens once
 	if (ssh_con.endpoint != kOTInvalidEndpointRef)
 	{
-		OTCancelSynchronousCalls(ssh_con.endpoint, kOTCanceledErr);
-		CloseOpenTransport();
+		EndpointRef endpoint = ssh_con.endpoint;
 		ssh_con.endpoint = kOTInvalidEndpointRef;
+		OTCancelSynchronousCalls(endpoint, kOTCanceledErr);
+	}
+
+	if (open_transport_initialized)
+	{
+		open_transport_initialized = 0;
+		CloseOpenTransport(); // also closes any endpoints still open
 	}
 
 	// allow connecting if we're disconnected
@@ -1399,6 +1417,15 @@ int main(int argc, char** argv)
 	event_loop();
 
 	if (read_thread_command != EXIT) disconnect();
+
+	// let the read thread run until it has actually returned: quitting while
+	// it is still alive would leave it running on memory that's been freed
+	if (read_thread_id != kNoThreadID)
+	{
+		ThreadState state;
+		while (GetThreadState(read_thread_id, &state) == noErr) YieldToAnyThread();
+		read_thread_id = kNoThreadID;
+	}
 
 	if (con.vterm != NULL) vterm_free(con.vterm);
 

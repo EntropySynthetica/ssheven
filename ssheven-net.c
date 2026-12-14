@@ -33,19 +33,32 @@ void ssh_write(char* buf, size_t len)
 // read from the channel and print to console
 void ssh_read(void)
 {
-	size_t rc = libssh2_channel_read(ssh_con.channel, ssh_con.recv_buffer, SSHEVEN_BUFFER_SIZE);
+	// must be signed: errors are negative, and as a size_t they would look
+	// like a huge read and send random memory to the terminal
+	ssize_t rc = libssh2_channel_read(ssh_con.channel, ssh_con.recv_buffer, SSHEVEN_BUFFER_SIZE);
 
 	if (rc == 0) return;
 
-	if (rc <= 0)
+	if (rc < 0)
 	{
-		printf_i("channel read error: %s\r\n", libssh2_error_string((int)rc));
-		read_thread_command = EXIT;
+		// expected when we're shutting the connection down ourselves
+		if (read_thread_command != EXIT)
+		{
+			printf_i("channel read error: %s\r\n", libssh2_error_string((int)rc));
+			read_thread_command = EXIT;
+		}
+		return;
 	}
 
-	while (rc > 0)
+	size_t remaining = (size_t)rc;
+	const char* data = ssh_con.recv_buffer;
+
+	while (remaining > 0)
 	{
-		rc -= vterm_input_write(con.vterm, ssh_con.recv_buffer, rc);
+		size_t written = vterm_input_write(con.vterm, data, remaining);
+		if (written == 0) break;
+		data += written;
+		remaining -= written;
 	}
 }
 
@@ -137,6 +150,9 @@ ot_unbind:
 
 		err = OTCloseProvider(ssh_con.endpoint);
 		if (err != noErr) printf_i("OTCloseProvider failed.\r\n");
+
+		// the endpoint is gone, make sure nothing else tries to use it
+		ssh_con.endpoint = kOTInvalidEndpointRef;
 	}
 
 	printf_i("\r\nDisconnected\r\n");
